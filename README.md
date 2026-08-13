@@ -34,6 +34,12 @@ echo '-1.2.3.4' | nc -U /tmp/banip.sock
 # OK
 ```
 
+Dynamic bans auto-expire **1 hour** after they're set. Re-sending `+<ip>` for an
+already-banned IP refreshes its expiry back to a full hour. There's no
+background sweep — expired entries are evicted lazily, the moment they're next
+checked (an incoming request, a `list`, or another `+`/`-` on that IP), but
+they stop blocking requests immediately once expired regardless.
+
 
 ---
 
@@ -76,11 +82,16 @@ cp objs/ngx_http_banip_module.so /etc/nginx/modules/
 ```sh
 docker buildx build --no-cache --progress=plain -t nginx-banip-c .
 #docker buildx build -t nginx-banip-c .
-docker run --rm -d -p 8000:8000 nginx-banip-c
+docker buildx build --output type=local,dest=. .
+docker run --rm -p 8000:8000 --name nginx-banip-c nginx-banip-c
 
-# Should return 403
-curl -v --interface 192.168.1.100 http://127.0.0.1:8000/
+docker exec nginx-banip-c sh -c "printf '+172.17.0.1\n' | nc -U /tmp/banip.sock"
+docker exec nginx-banip-c sh -c "printf 'list\n' | nc -U /tmp/banip.sock"
+```
 
-# Should return 200/404 for non-banned IPs
-curl -v http://127.0.0.1:8000/
+To copy just the built `.so` out to the host (no running container needed):
+
+```sh
+docker build --target export --output type=local,dest=. .
+# -> ./ngx_http_banip_module.so
 ```

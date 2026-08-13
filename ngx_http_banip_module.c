@@ -10,13 +10,16 @@
  *   ban_ip_socket <path>; — allowed in http{} only
  *
  *   Send a line to the socket:
- *     +1.2.3.4      ban an IPv4 or IPv6 address
+ *     +1.2.3.4      ban an IPv4 or IPv6 address (expires after 1h; re-banning
+ *                   an already-banned IP refreshes its expiry)
  *     -1.2.3.4      unban
  *     list          dump current dynamic ban list (one IP per line)
  *
  * The dynamic ban list lives in an nginx shared-memory zone so every worker
  * sees every change instantly.  Each worker spawns one POSIX thread to accept
  * connections on the socket.  A spinlock (ngx_atomic_t) serialises writes.
+ * Expired entries are evicted lazily — on lookup, and while walking the tree
+ * for `list` — rather than by a background sweep.
  *
  * Build (inside c/):
  *   /path/to/nginx-src/configure --with-compat --add-dynamic-module=$(pwd)
@@ -36,6 +39,7 @@
 #define BANIP_ENTRY_LEN     46     /* max IP string length (IPv6 + NUL)      */
 #define BANIP_SHM_NAME      "banip_shm"
 #define BANIP_SHM_SIZE      (128 * 1024)   /* enough for slab metadata + dynamic nodes */
+#define BANIP_TTL_SEC       3600   /* dynamic bans auto-expire after 1 hour  */
 
 /* client->buffer sizing: '+'/'-' command prefix + "\r\n" + NUL terminator */
 #define BANIP_CMD_OVERHEAD  4
@@ -61,7 +65,16 @@ typedef struct {
     ngx_rbtree_node_t  node;
     u_char             ip[BANIP_ENTRY_LEN];
     ngx_uint_t         len;
+    time_t             expires;
 } ngx_http_banip_node_t;
+
+typedef struct {
+    char        buffer[BANIP_ENTRY_LEN + BANIP_CMD_OVERHEAD];
+    ngx_uint_t  length;
+    u_char     *response;
+    size_t      response_len;
+    size_t      response_sent;
+} ngx_http_banip_client_t;
 
 /* Shared state for bans lives in memory allocated from the NGINX slab pool.
  * The slab pool itself is stored at the start of the shared-memory zone and is
@@ -75,18 +88,24 @@ typedef struct {
     ngx_rbtree_node_t    sentinel;
 } ngx_http_banip_shm_t;
 
-typedef struct {
-    char        buffer[BANIP_ENTRY_LEN + BANIP_CMD_OVERHEAD];
-    ngx_uint_t  length;
-    u_char     *response;
-    size_t      response_len;
-    size_t      response_sent;
-} ngx_http_banip_client_t;
+static ngx_http_banip_shm_t  *ngx_http_banip_shm;   /* pointer to tree state */
+static ngx_slab_pool_t        *ngx_http_banip_slab_pool;
 
 static ngx_rbtree_key_t
 ngx_http_banip_hash_ip(const u_char *ip, size_t len)
 {
     return ngx_crc32_long((u_char *) ip, len);
+}
+
+/* Removes an expired (or otherwise doomed) node from the tree and returns its
+ * memory to the slab pool.  Caller must hold shm->lock.
+ */
+static void
+ngx_http_banip_evict(ngx_http_banip_shm_t *shm, ngx_http_banip_node_t *ban)
+{
+    ngx_rbtree_delete(&shm->tree, &ban->node);
+    ngx_slab_free(ngx_http_banip_slab_pool, ban);
+    shm->count--;
 }
 
 static ngx_http_banip_node_t *
@@ -95,8 +114,10 @@ ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
     ngx_rbtree_key_t       key;
     ngx_rbtree_node_t     *node;
     ngx_http_banip_node_t *ban;
+    time_t                  now;
 
     key = ngx_http_banip_hash_ip(ip, len);
+    now = ngx_time();
 
     node = shm->tree.root;
     while (node != &shm->sentinel) {
@@ -112,6 +133,10 @@ ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
 
         ban = ngx_rbtree_data(node, ngx_http_banip_node_t, node);
         if (ban->len == len && ngx_memcmp(ban->ip, ip, len) == 0) {
+            if (ban->expires <= now) {
+                ngx_http_banip_evict(shm, ban);
+                return NULL;
+            }
             return ban;
         }
 
@@ -120,6 +145,10 @@ ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
         while (node != &shm->sentinel) {
             ban = ngx_rbtree_data(node, ngx_http_banip_node_t, node);
             if (ban->len == len && ngx_memcmp(ban->ip, ip, len) == 0) {
+                if (ban->expires <= now) {
+                    ngx_http_banip_evict(shm, ban);
+                    return NULL;
+                }
                 return ban;
             }
             node = node->right;
@@ -138,11 +167,6 @@ typedef struct {
     ngx_shm_zone_t        *shm_zone;
     ngx_listening_t       *listener;
 } ngx_http_banip_main_conf_t;
-
-/* ── globals ─────────────────────────────────────────────────────────────── */
-
-static ngx_http_banip_shm_t  *ngx_http_banip_shm;   /* pointer to tree state */
-static ngx_slab_pool_t        *ngx_http_banip_slab_pool;
 
 /* ── forward declarations ─────────────────────────────────────────────────── */
 
@@ -493,7 +517,11 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
         found = ngx_http_banip_lookup(ngx_http_banip_shm,
                                      (u_char *) ip, strlen(ip));
 
-        if (found == NULL) {
+        if (found != NULL) {
+            /* already banned: re-banning refreshes the expiry */
+            found->expires = ngx_time() + BANIP_TTL_SEC;
+
+        } else {
             node = ngx_slab_alloc(ngx_http_banip_slab_pool,
                                   sizeof(ngx_http_banip_node_t));
             if (node == NULL) {
@@ -505,6 +533,7 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
             ngx_memzero(node, sizeof(*node));
             ngx_memcpy(node->ip, ip, strlen(ip));
             node->len = (ngx_uint_t) strlen(ip);
+            node->expires = ngx_time() + BANIP_TTL_SEC;
             node->node.left = &ngx_http_banip_shm->sentinel;
             node->node.right = &ngx_http_banip_shm->sentinel;
             node->node.parent = &ngx_http_banip_shm->sentinel;
@@ -526,9 +555,7 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
                                      (u_char *) ip, strlen(ip));
 
         if (found != NULL) {
-            ngx_rbtree_delete(&ngx_http_banip_shm->tree, &found->node);
-            ngx_slab_free(ngx_http_banip_slab_pool, found);
-            ngx_http_banip_shm->count--;
+            ngx_http_banip_evict(ngx_http_banip_shm, found);
         }
 
         ngx_unlock(&ngx_http_banip_shm->lock);
@@ -563,15 +590,25 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
             if (ngx_http_banip_shm->tree.root
                 != &ngx_http_banip_shm->sentinel)
             {
+                ngx_rbtree_node_t  *next;
+                time_t               now = ngx_time();
+
                 tree_node = ngx_rbtree_min(ngx_http_banip_shm->tree.root,
                                           &ngx_http_banip_shm->sentinel);
                 while (tree_node != NULL) {
                     found = ngx_rbtree_data(tree_node, ngx_http_banip_node_t, node);
-                    ngx_memcpy(context->response + context->response_len,
-                               found->ip, found->len);
-                    context->response_len += found->len;
-                    context->response[context->response_len++] = '\n';
-                    tree_node = ngx_rbtree_next(&ngx_http_banip_shm->tree, tree_node);
+                    next = ngx_rbtree_next(&ngx_http_banip_shm->tree, tree_node);
+
+                    if (found->expires <= now) {
+                        ngx_http_banip_evict(ngx_http_banip_shm, found);
+                    } else {
+                        ngx_memcpy(context->response + context->response_len,
+                                   found->ip, found->len);
+                        context->response_len += found->len;
+                        context->response[context->response_len++] = '\n';
+                    }
+
+                    tree_node = next;
                 }
             }
 

@@ -19,7 +19,8 @@ RUN NGX_VERSION=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+') \
     && tar xf nginx-${NGX_VERSION}.tar.gz \
     && mv nginx-${NGX_VERSION} /nginx-src
 
-COPY . /module/
+COPY ./config /module/
+COPY ./ngx_http_banip_module.c /module/
 
 # Strip Windows CR from all module files so the shell can source `config`.
 RUN find /module -type f | xargs dos2unix
@@ -32,6 +33,12 @@ RUN cd /nginx-src \
         --add-dynamic-module=/module \
     && make modules \
     && ls -la objs/*.so
+
+# ── export stage ─────────────────────────────────────────────────────────────
+# Lets the built .so be pulled out to the host without starting a container:
+#   docker build --target export --output type=local,dest=. .
+FROM scratch AS export
+COPY --from=builder /nginx-src/objs/ngx_http_banip_module.so /ngx_http_banip_module.so
 
 # ── runtime stage ─────────────────────────────────────────────────────────────
 FROM nginx:1.26-bookworm
