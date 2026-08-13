@@ -448,6 +448,7 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
     ngx_http_banip_node_t *node, *found;
     ngx_rbtree_node_t     *tree_node;
     size_t                  response_len;
+    ngx_uint_t              count;
 
     context = client->data;
 
@@ -519,17 +520,20 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
 
     } else if (ngx_strncmp(buf, "list", 4) == 0) {
         ngx_spinlock(&ngx_http_banip_shm->lock, 1, 2048);
+        count = ngx_http_banip_shm->count;
+        ngx_unlock(&ngx_http_banip_shm->lock);
 
-        response_len = ngx_http_banip_shm->count * BANIP_ENTRY_LEN;
+        response_len = count * BANIP_ENTRY_LEN;
         context->response = ngx_pnalloc(client->pool, response_len);
         if (context->response == NULL && response_len != 0) {
-            ngx_unlock(&ngx_http_banip_shm->lock);
             (void) ngx_http_banip_set_response(client,
                                                 (u_char *) "ERR no memory\n", 14);
             return;
         }
         context->response_len = 0;
         context->response_sent = 0;
+
+        ngx_spinlock(&ngx_http_banip_shm->lock, 1, 2048);
 
         if (ngx_http_banip_shm->tree.root
             != &ngx_http_banip_shm->sentinel)
@@ -538,6 +542,12 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
                                       &ngx_http_banip_shm->sentinel);
             while (tree_node != NULL) {
                 found = ngx_rbtree_data(tree_node, ngx_http_banip_node_t, node);
+                if (context->response_len + found->len + 1 > response_len) {
+                    /* list grew since the size was snapshotted outside the
+                     * lock; stop rather than overflow the buffer.
+                     */
+                    break;
+                }
                 ngx_memcpy(context->response + context->response_len,
                            found->ip, found->len);
                 context->response_len += found->len;
