@@ -637,19 +637,28 @@ static ngx_int_t
 ngx_http_banip_handler(ngx_http_request_t *r)
 {
     ngx_str_t                  client_addr;
+    ngx_http_banip_node_t     *found;
+
     client_addr = r->connection->addr_text;
 
-
-    /* Check dynamic ban list from shared memory */
-    if (ngx_http_banip_shm == NULL || ngx_http_banip_shm->count == 0) {
+    if (ngx_http_banip_shm == NULL) {
         return NGX_DECLINED;
     }
 
+    /* Check dynamic ban list from shared memory. count is read under the
+     * lock (not as an unlocked fast-path check) so a ban added by another
+     * worker can't be missed for this request.
+     */
     ngx_http_banip_lock(ngx_http_banip_shm);
 
-    if (ngx_http_banip_lookup(ngx_http_banip_shm,
-                              client_addr.data, client_addr.len) != NULL)
-    {
+    if (ngx_http_banip_shm->count == 0) {
+        ngx_unlock(&ngx_http_banip_shm->lock);
+        return NGX_DECLINED;
+    }
+
+    found = ngx_http_banip_lookup(ngx_http_banip_shm,
+                                  client_addr.data, client_addr.len);
+    if (found != NULL) {
         ngx_unlock(&ngx_http_banip_shm->lock);
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "banip: dynamic block %V", &client_addr);
