@@ -458,7 +458,7 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
 
     if (ngx_http_banip_shm == NULL) {
         (void) ngx_http_banip_set_response(client,
-                                            (u_char *) "ERR no shared memory\n", 20);
+                                            (u_char *) "ERR no shared memory\n", 21);
         return;
     }
 
