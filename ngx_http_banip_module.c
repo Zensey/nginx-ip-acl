@@ -59,6 +59,9 @@ typedef struct {
 typedef struct {
     char        buffer[BANIP_ENTRY_LEN + 4];
     ngx_uint_t  length;
+    u_char     *response;
+    size_t      response_len;
+    size_t      response_sent;
 } ngx_http_banip_client_t;
 
 static ngx_rbtree_key_t
@@ -134,9 +137,12 @@ static ngx_int_t  ngx_http_banip_init_zone(ngx_shm_zone_t *shm_zone,
 static ngx_int_t  ngx_http_banip_init_process(ngx_cycle_t *cycle);
 static void       ngx_http_banip_init_connection(ngx_connection_t *client);
 static void       ngx_http_banip_client_handler(ngx_event_t *ev);
+static void       ngx_http_banip_write_handler(ngx_event_t *ev);
 static void       ngx_http_banip_close_client(ngx_connection_t *client);
-static void       ngx_http_banip_handle_command(int fd, char *buf,
+static void       ngx_http_banip_handle_command(ngx_connection_t *client, char *buf,
                       size_t length);
+static ngx_int_t  ngx_http_banip_set_response(ngx_connection_t *client,
+                      const u_char *response, size_t length);
 
 /* ── directives ───────────────────────────────────────────────────────────── */
 
@@ -382,8 +388,41 @@ ngx_http_banip_client_handler(ngx_event_t *ev)
     if (n > 0) {
         context->length += (ngx_uint_t) n;
         context->buffer[context->length] = '\0';
-        ngx_http_banip_handle_command(client->fd, context->buffer,
+        ngx_http_banip_handle_command(client, context->buffer,
                                       context->length);
+    }
+
+    ngx_http_banip_write_handler(client->write);
+}
+
+static void
+ngx_http_banip_write_handler(ngx_event_t *ev)
+{
+    ngx_connection_t       *client;
+    ngx_http_banip_client_t *context;
+    ssize_t                 n;
+
+    client = ev->data;
+    context = client->data;
+
+    while (context->response_sent < context->response_len) {
+        n = client->send(client, context->response + context->response_sent,
+                         context->response_len - context->response_sent);
+        if (n == NGX_AGAIN) {
+            if (!client->write->active
+                && ngx_add_event(client->write, NGX_WRITE_EVENT, 0) != NGX_OK)
+            {
+                ngx_http_banip_close_client(client);
+            }
+            return;
+        }
+
+        if (n == NGX_ERROR || n == 0) {
+            ngx_http_banip_close_client(client);
+            return;
+        }
+
+        context->response_sent += (size_t) n;
     }
 
     ngx_http_banip_close_client(client);
@@ -401,11 +440,15 @@ ngx_http_banip_close_client(ngx_connection_t *client)
 }
 
 static void
-ngx_http_banip_handle_command(int fd, char *buf, size_t n)
+ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
 {
+    ngx_http_banip_client_t *context;
     char                  *ip;
     ngx_http_banip_node_t *node, *found;
     ngx_rbtree_node_t     *tree_node;
+    size_t                  response_len;
+
+    context = client->data;
 
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
         n--;
@@ -413,14 +456,16 @@ ngx_http_banip_handle_command(int fd, char *buf, size_t n)
     buf[n] = '\0';
 
     if (ngx_http_banip_shm == NULL) {
-        send(fd, "ERR no shared memory\n", 21, 0);
+        (void) ngx_http_banip_set_response(client,
+                                            (u_char *) "ERR no shared memory\n", 20);
         return;
     }
 
     if (buf[0] == '+') {
         ip = buf + 1;
         if (strlen(ip) == 0 || strlen(ip) >= BANIP_ENTRY_LEN) {
-            send(fd, "ERR invalid ip\n", 15, 0);
+            (void) ngx_http_banip_set_response(client,
+                                                (u_char *) "ERR invalid ip\n", 15);
             return;
         }
 
@@ -434,7 +479,8 @@ ngx_http_banip_handle_command(int fd, char *buf, size_t n)
                                   sizeof(ngx_http_banip_node_t));
             if (node == NULL) {
                 ngx_unlock(&ngx_http_banip_shm->lock);
-                send(fd, "ERR no memory\n", 15, 0);
+                (void) ngx_http_banip_set_response(client,
+                                                    (u_char *) "ERR no memory\n", 14);
                 return;
             }
 
@@ -451,7 +497,7 @@ ngx_http_banip_handle_command(int fd, char *buf, size_t n)
         }
 
         ngx_unlock(&ngx_http_banip_shm->lock);
-        send(fd, "OK\n", 3, 0);
+    (void) ngx_http_banip_set_response(client, (u_char *) "OK\n", 3);
 
     } else if (buf[0] == '-') {
         ip = buf + 1;
@@ -468,10 +514,21 @@ ngx_http_banip_handle_command(int fd, char *buf, size_t n)
         }
 
         ngx_unlock(&ngx_http_banip_shm->lock);
-        send(fd, "OK\n", 3, 0);
+        (void) ngx_http_banip_set_response(client, (u_char *) "OK\n", 3);
 
     } else if (ngx_strncmp(buf, "list", 4) == 0) {
         ngx_spinlock(&ngx_http_banip_shm->lock, 1, 2048);
+
+        response_len = ngx_http_banip_shm->count * BANIP_ENTRY_LEN;
+        context->response = ngx_pnalloc(client->pool, response_len);
+        if (context->response == NULL && response_len != 0) {
+            ngx_unlock(&ngx_http_banip_shm->lock);
+            (void) ngx_http_banip_set_response(client,
+                                                (u_char *) "ERR no memory\n", 14);
+            return;
+        }
+        context->response_len = 0;
+        context->response_sent = 0;
 
         if (ngx_http_banip_shm->tree.root
             != &ngx_http_banip_shm->sentinel)
@@ -480,8 +537,10 @@ ngx_http_banip_handle_command(int fd, char *buf, size_t n)
                                       &ngx_http_banip_shm->sentinel);
             while (tree_node != NULL) {
                 found = ngx_rbtree_data(tree_node, ngx_http_banip_node_t, node);
-                send(fd, (char *) found->ip, found->len, 0);
-                send(fd, "\n", 1, 0);
+                ngx_memcpy(context->response + context->response_len,
+                           found->ip, found->len);
+                context->response_len += found->len;
+                context->response[context->response_len++] = '\n';
                 tree_node = ngx_rbtree_next(&ngx_http_banip_shm->tree, tree_node);
             }
         }
@@ -489,8 +548,27 @@ ngx_http_banip_handle_command(int fd, char *buf, size_t n)
         ngx_unlock(&ngx_http_banip_shm->lock);
 
     } else {
-        send(fd, "ERR unknown command\n", 20, 0);
+        (void) ngx_http_banip_set_response(client,
+                                            (u_char *) "ERR unknown command\n", 20);
     }
+}
+
+static ngx_int_t
+ngx_http_banip_set_response(ngx_connection_t *client, const u_char *response,
+    size_t length)
+{
+    ngx_http_banip_client_t  *context;
+
+    context = client->data;
+    context->response = ngx_pnalloc(client->pool, length);
+    if (context->response == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(context->response, response, length);
+    context->response_len = length;
+    context->response_sent = 0;
+    return NGX_OK;
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
