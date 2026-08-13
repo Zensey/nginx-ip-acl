@@ -519,44 +519,50 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
         (void) ngx_http_banip_set_response(client, (u_char *) "OK\n", 3);
 
     } else if (ngx_strncmp(buf, "list", 4) == 0) {
-        ngx_spinlock(&ngx_http_banip_shm->lock, 1, 2048);
-        count = ngx_http_banip_shm->count;
-        ngx_unlock(&ngx_http_banip_shm->lock);
+        for ( ;; ) {
+            ngx_spinlock(&ngx_http_banip_shm->lock, 1, 2048);
+            count = ngx_http_banip_shm->count;
+            ngx_unlock(&ngx_http_banip_shm->lock);
 
-        response_len = count * BANIP_ENTRY_LEN;
-        context->response = ngx_pnalloc(client->pool, response_len);
-        if (context->response == NULL && response_len != 0) {
-            (void) ngx_http_banip_set_response(client,
-                                                (u_char *) "ERR no memory\n", 14);
-            return;
-        }
-        context->response_len = 0;
-        context->response_sent = 0;
-
-        ngx_spinlock(&ngx_http_banip_shm->lock, 1, 2048);
-
-        if (ngx_http_banip_shm->tree.root
-            != &ngx_http_banip_shm->sentinel)
-        {
-            tree_node = ngx_rbtree_min(ngx_http_banip_shm->tree.root,
-                                      &ngx_http_banip_shm->sentinel);
-            while (tree_node != NULL) {
-                found = ngx_rbtree_data(tree_node, ngx_http_banip_node_t, node);
-                if (context->response_len + found->len + 1 > response_len) {
-                    /* list grew since the size was snapshotted outside the
-                     * lock; stop rather than overflow the buffer.
-                     */
-                    break;
-                }
-                ngx_memcpy(context->response + context->response_len,
-                           found->ip, found->len);
-                context->response_len += found->len;
-                context->response[context->response_len++] = '\n';
-                tree_node = ngx_rbtree_next(&ngx_http_banip_shm->tree, tree_node);
+            response_len = count * BANIP_ENTRY_LEN;
+            context->response = ngx_pnalloc(client->pool, response_len);
+            if (context->response == NULL && response_len != 0) {
+                (void) ngx_http_banip_set_response(client,
+                                                    (u_char *) "ERR no memory\n", 14);
+                return;
             }
-        }
+            context->response_len = 0;
+            context->response_sent = 0;
 
-        ngx_unlock(&ngx_http_banip_shm->lock);
+            ngx_spinlock(&ngx_http_banip_shm->lock, 1, 2048);
+
+            if (ngx_http_banip_shm->count > count) {
+                /* list grew since the size was snapshotted outside the
+                 * lock; retry with a fresh snapshot rather than risk an
+                 * overflow or send a silently truncated response.
+                 */
+                ngx_unlock(&ngx_http_banip_shm->lock);
+                continue;
+            }
+
+            if (ngx_http_banip_shm->tree.root
+                != &ngx_http_banip_shm->sentinel)
+            {
+                tree_node = ngx_rbtree_min(ngx_http_banip_shm->tree.root,
+                                          &ngx_http_banip_shm->sentinel);
+                while (tree_node != NULL) {
+                    found = ngx_rbtree_data(tree_node, ngx_http_banip_node_t, node);
+                    ngx_memcpy(context->response + context->response_len,
+                               found->ip, found->len);
+                    context->response_len += found->len;
+                    context->response[context->response_len++] = '\n';
+                    tree_node = ngx_rbtree_next(&ngx_http_banip_shm->tree, tree_node);
+                }
+            }
+
+            ngx_unlock(&ngx_http_banip_shm->lock);
+            break;
+        }
 
     } else {
         (void) ngx_http_banip_set_response(client,
