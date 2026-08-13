@@ -126,23 +126,14 @@ ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
             continue;
         }
 
-        if (key > node->key) {
-            node = node->right;
-            continue;
-        }
-
-        ban = ngx_rbtree_data(node, ngx_http_banip_node_t, node);
-        if (ban->len == len && ngx_memcmp(ban->ip, ip, len) == 0) {
-            if (ban->expires <= now) {
-                ngx_http_banip_evict(shm, ban);
-                return NULL;
-            }
-            return ban;
-        }
-
-        /* hash collision: continue searching the tree by exact match */
-        node = node->left;
-        while (node != &shm->sentinel) {
+        /* key >= node->key. ngx_rbtree_insert_value() places nodes with
+         * equal keys to the right of ones already in the tree, so any
+         * other node sharing our key can only be this node itself or
+         * something in its right subtree — never its left. Check this
+         * node on a hash collision (key match, IP mismatch) and keep
+         * walking right rather than only checking the first match found.
+         */
+        if (key == node->key) {
             ban = ngx_rbtree_data(node, ngx_http_banip_node_t, node);
             if (ban->len == len && ngx_memcmp(ban->ip, ip, len) == 0) {
                 if (ban->expires <= now) {
@@ -151,10 +142,9 @@ ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
                 }
                 return ban;
             }
-            node = node->right;
         }
 
-        return NULL;
+        node = node->right;
     }
 
     return NULL;
