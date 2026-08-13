@@ -359,6 +359,7 @@ ngx_http_banip_init_connection(ngx_connection_t *client)
 
     client->data = context;
     client->read->handler = ngx_http_banip_client_handler;
+    client->write->handler = ngx_http_banip_write_handler;
     if (ngx_add_event(client->read, NGX_READ_EVENT, 0) != NGX_OK) {
         ngx_http_banip_close_client(client);
     }
