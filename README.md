@@ -80,13 +80,13 @@ cp objs/ngx_http_banip_module.so /etc/nginx/modules/
 ### Building with Docker
 
 ```sh
-docker buildx build --no-cache --progress=plain -t nginx-banip-c .
 #docker buildx build -t nginx-banip-c .
-docker buildx build --output type=local,dest=. .
+#docker buildx build --output type=local,dest=. .
+docker buildx build --no-cache --progress=plain -t nginx-banip-c .
 docker run --rm -p 8000:8000 --name nginx-banip-c nginx-banip-c
 
-docker exec nginx-banip-c sh -c "printf '+172.17.0.1\n' | nc -U /tmp/banip.sock"
-docker exec nginx-banip-c sh -c "printf 'list\n' | nc -U /tmp/banip.sock"
+docker exec nginx-banip-c sh -c "echo '+172.17.0.1\n' | nc -U /tmp/banip.sock"
+docker exec nginx-banip-c sh -c "echo 'list\n' | nc -U /tmp/banip.sock"
 ```
 
 To copy just the built `.so` out to the host (no running container needed):
