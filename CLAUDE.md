@@ -8,11 +8,6 @@ An NGINX dynamic module (single C file, `ngx_http_banip_module.c`) that returns
 HTTP 403 to requests from banned IPs. Bans are managed at runtime over a Unix
 socket and shared across all worker processes via an nginx shared-memory zone.
 
-There is no static `ban_ip` config directive despite what the file's top
-comment says — only the dynamic, socket-driven path (`ban_ip_socket`) is
-actually implemented. Don't trust that comment block; the code below it is the
-source of truth.
-
 ## Build & run
 
 No test suite or linter is set up; verification is a manual build + smoke
