@@ -1,32 +1,48 @@
 /*
  * ngx_http_banip_module.c
  *
- * NGINX dynamic module (C) — bans IP addresses with dynamic runtime control.
+ * NGINX dynamic module (C) — checks IP addresses against one or more named
+ * lists, with dynamic runtime control.
  *
- * Dynamic bans (Unix socket, shared across all workers):
- *   ban_ip_socket <path>; — allowed in http{} only
+ * Lists (http{} block):
+ *   banip_socket <path>;                    — Unix socket for runtime control
+ *   banip_list <name> [<persist_file>];      — declare a named list, one per
+ *                                               directive, optionally persisted
+ *                                               to disk
  *
- *   Send a line to the socket:
- *     +1.2.3.4      ban an IPv4 or IPv6 address (expires after 1h; re-banning
- *                   an already-banned IP refreshes its expiry)
- *     -1.2.3.4      unban
- *     list          dump current dynamic ban list (one IP per line)
+ * Using a list in a server/location block:
+ *   banip_use <name> deny;         — blacklist: 429 if the client IP IS in
+ *                                     <name>
+ *   banip_use <name> deny <code>;  — same, but responds with <code> instead
+ *                                     of 429 (e.g. deny 444; to just drop the
+ *                                     connection); <code> is optional
+ *   banip_use <name> allow;        — whitelist: 403 if the client IP is NOT
+ *                                     in <name>
  *
- * The dynamic ban list lives in an nginx shared-memory zone so every worker
- * sees every change instantly.  Each worker spawns one POSIX thread to accept
- * connections on the socket.  A spinlock (ngx_atomic_t) serialises writes.
- * Expired entries are evicted lazily — on lookup, and while walking the tree
- * for `list` — rather than by a background sweep.
+ *   Several banip_use directives may be combined in the same block. Any
+ *   deny-list match blocks the request; if at least one allow-list is
+ *   configured, the client must match at least one of them. A location
+ *   without any banip_use inherits its server's rules.
  *
- * Persistence to disk (optional):
- *   ban_ip_persist_file <path>; — allowed in http{} only, requires
- *                                 ban_ip_socket to also be configured
+ * Socket protocol (line-based, one or more commands per connection):
+ *   +<list>,<ip>   add <ip> to <list> (expires after 1h; re-adding an IP
+ *                  already in <list> refreshes its expiry)
+ *   -<list>,<ip>   remove <ip> from <list>
+ *   list <list>    dump <list>'s current entries (one IP per line)
  *
- *   Worker 0 snapshots the current (non-expired) ban list to <path> every
- *   BANIP_PERSIST_INTERVAL_MS, and once more on that worker's shutdown. The
+ * All named lists share one nginx shared-memory zone so every worker process
+ * sees every change instantly, each list holding its own red-black tree and
+ * spinlock. Expired entries are evicted lazily — on lookup, and while walking
+ * a tree for `list <name>` — rather than by a background sweep.
+ *
+ * Persistence to disk (optional, per list):
+ *   banip_list <name> <persist_file>;
+ *
+ *   Worker 0 snapshots each list with a configured persist file to disk every
+ *   BANIP_PERSIST_INTERVAL_MS, and once more on that worker's shutdown. Each
  *   file is written to "<path>.tmp" and renamed into place so a reader never
- *   sees a partial write. On startup, the file (if any) is loaded back into
- *   the shared tree before the first request is served.
+ *   sees a partial write. On startup, each file (if any) is loaded back into
+ *   its list before the first request is served.
  *
  * Build
  *   /path/to/nginx-src/configure --with-compat --add-dynamic-module=$(pwd)
@@ -45,16 +61,25 @@
 /* ── tunables ────────────────────────────────────────────────────────────── */
 
 #define BANIP_ENTRY_LEN     46     /* max IP string length (IPv6 + NUL)      */
+#define BANIP_LIST_NAME_LEN 32     /* max list name length (+ NUL)           */
+#define BANIP_MAX_LISTS     32     /* max number of banip_list declarations */
 #define BANIP_SHM_NAME      "banip_shm"
-#define BANIP_SHM_SIZE      (128 * 1024)   /* enough for slab metadata + dynamic nodes */
-#define BANIP_TTL_SEC       3600   /* dynamic bans auto-expire after 1 hour  */
+
+/* Shared-memory zone size: a fixed base for the slab allocator's own
+ * metadata plus the per-list shm structs, and a fixed budget per declared
+ * list for its dynamic entries.
+ */
+#define BANIP_SHM_SIZE_BASE       (64 * 1024)
+#define BANIP_SHM_SIZE_PER_LIST   (128 * 1024)
+
+#define BANIP_TTL_SEC       3600   /* dynamic entries auto-expire after 1 hour */
 
 #define BANIP_PERSIST_INTERVAL_MS  60000   /* periodic save cadence: 60s     */
 #define BANIP_PERSIST_PATH_MAX     460     /* leaves room for a stack ".tmp" buffer */
 #define BANIP_TIME_MAX_LEN         20      /* digits in a 64-bit time_t, generously */
 
-/* client->buffer sizing: '+'/'-' command prefix + "\r\n" + NUL terminator */
-#define BANIP_CMD_OVERHEAD  4
+/* client->buffer sizing: '+'/'-' + list name + ',' + ip + "\r\n" + NUL */
+#define BANIP_CMD_OVERHEAD  6
 
 /* ngx_spinlock() arguments: value stored in the lock while held, and the
  * number of busy-spin iterations attempted before sched_yield().
@@ -62,8 +87,8 @@
 #define BANIP_SPINLOCK_VALUE  1
 #define BANIP_SPINLOCK_SPINS  2048
 
-#define ngx_http_banip_lock(shm) \
-    ngx_spinlock(&(shm)->lock, BANIP_SPINLOCK_VALUE, BANIP_SPINLOCK_SPINS)
+#define ngx_http_banip_lock(list) \
+    ngx_spinlock(&(list)->lock, BANIP_SPINLOCK_VALUE, BANIP_SPINLOCK_SPINS)
 
 /* Sends a string literal as the client response; sizeof(text) - 1 keeps the
  * byte count in sync with the literal so it can never drift out of step.
@@ -72,7 +97,7 @@
     ngx_http_banip_set_response((client), (const u_char *) (text), \
                                  sizeof(text) - 1)
 
-/* Dynamic shared-memory node stored in a red-black tree. */
+/* Dynamic shared-memory node stored in a list's red-black tree. */
 typedef struct {
     ngx_rbtree_node_t  node;
     u_char             ip[BANIP_ENTRY_LEN];
@@ -81,28 +106,37 @@ typedef struct {
 } ngx_http_banip_node_t;
 
 typedef struct {
-    char        buffer[BANIP_ENTRY_LEN + BANIP_CMD_OVERHEAD];
+    char        buffer[BANIP_ENTRY_LEN + BANIP_LIST_NAME_LEN + BANIP_CMD_OVERHEAD];
     ngx_uint_t  length;
     u_char     *response;
     size_t      response_len;
     size_t      response_sent;
 } ngx_http_banip_client_t;
 
-/* Shared state for bans lives in memory allocated from the NGINX slab pool.
- * The slab pool itself is stored at the start of the shared-memory zone and is
- * managed by nginx; the actual ban tree is allocated from that pool so it does
- * not collide with the allocator metadata.
+/* One named list's shared state: its own spinlock, count and tree, so
+ * independent lists never contend with each other.
  */
 typedef struct {
     ngx_atomic_t         lock;
     ngx_uint_t           count;
     ngx_rbtree_t         tree;
     ngx_rbtree_node_t    sentinel;
+    u_char               name[BANIP_LIST_NAME_LEN];
+    ngx_uint_t           name_len;
+} ngx_http_banip_list_shm_t;
+
+/* Top-level shared state, allocated from the NGINX slab pool. The slab pool
+ * itself is stored at the start of the shared-memory zone and is managed by
+ * nginx; this struct (and each list's tree nodes) is allocated from that
+ * pool so it does not collide with the allocator's own metadata.
+ */
+typedef struct {
+    ngx_uint_t                  nlists;
+    ngx_http_banip_list_shm_t   lists[BANIP_MAX_LISTS];
 } ngx_http_banip_shm_t;
 
-static ngx_http_banip_shm_t  *ngx_http_banip_shm;   /* pointer to tree state */
+static ngx_http_banip_shm_t  *ngx_http_banip_shm;   /* pointer to shared state */
 static ngx_slab_pool_t        *ngx_http_banip_slab_pool;
-static ngx_str_t              ngx_http_banip_persist_path = ngx_null_string;
 static ngx_event_t            ngx_http_banip_persist_event;
 
 static ngx_rbtree_key_t
@@ -111,19 +145,19 @@ ngx_http_banip_hash_ip(const u_char *ip, size_t len)
     return ngx_crc32_long((u_char *) ip, len);
 }
 
-/* Removes an expired (or otherwise doomed) node from the tree and returns its
- * memory to the slab pool.  Caller must hold shm->lock.
+/* Removes an expired (or otherwise doomed) node from a list's tree and
+ * returns its memory to the slab pool. Caller must hold list->lock.
  */
 static void
-ngx_http_banip_evict(ngx_http_banip_shm_t *shm, ngx_http_banip_node_t *ban)
+ngx_http_banip_evict(ngx_http_banip_list_shm_t *list, ngx_http_banip_node_t *ban)
 {
-    ngx_rbtree_delete(&shm->tree, &ban->node);
+    ngx_rbtree_delete(&list->tree, &ban->node);
     ngx_slab_free(ngx_http_banip_slab_pool, ban);
-    shm->count--;
+    list->count--;
 }
 
 static ngx_http_banip_node_t *
-ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
+ngx_http_banip_lookup(ngx_http_banip_list_shm_t *list, const u_char *ip, size_t len)
 {
     ngx_rbtree_key_t       key;
     ngx_rbtree_node_t     *node, *lower;
@@ -144,9 +178,9 @@ ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
      * entirely), then walk forward via in-order successor while the key
      * still matches, checking each node's IP in turn.
      */
-    node = shm->tree.root;
+    node = list->tree.root;
     lower = NULL;
-    while (node != &shm->sentinel) {
+    while (node != &list->sentinel) {
         if (key <= node->key) {
             lower = node;
             node = node->left;
@@ -156,16 +190,39 @@ ngx_http_banip_lookup(ngx_http_banip_shm_t *shm, const u_char *ip, size_t len)
     }
 
     for (node = lower;
-         node != NULL && node != &shm->sentinel && node->key == key;
-         node = ngx_rbtree_next(&shm->tree, node))
+         node != NULL && node != &list->sentinel && node->key == key;
+         node = ngx_rbtree_next(&list->tree, node))
     {
         ban = ngx_rbtree_data(node, ngx_http_banip_node_t, node);
         if (ban->len == len && ngx_memcmp(ban->ip, ip, len) == 0) {
             if (ban->expires <= now) {
-                ngx_http_banip_evict(shm, ban);
+                ngx_http_banip_evict(list, ban);
                 return NULL;
             }
             return ban;
+        }
+    }
+
+    return NULL;
+}
+
+/* Finds a declared list by name in shared memory (used by the socket
+ * protocol, which addresses lists by name rather than by index).
+ */
+static ngx_http_banip_list_shm_t *
+ngx_http_banip_find_list(const u_char *name, size_t len)
+{
+    ngx_uint_t  i;
+
+    if (ngx_http_banip_shm == NULL) {
+        return NULL;
+    }
+
+    for (i = 0; i < ngx_http_banip_shm->nlists; i++) {
+        if (ngx_http_banip_shm->lists[i].name_len == len
+            && ngx_memcmp(ngx_http_banip_shm->lists[i].name, name, len) == 0)
+        {
+            return &ngx_http_banip_shm->lists[i];
         }
     }
 
@@ -178,25 +235,54 @@ typedef struct {
     ngx_str_t              socket_path;
     ngx_shm_zone_t        *shm_zone;
     ngx_listening_t       *listener;
+    ngx_str_t              list_names[BANIP_MAX_LISTS];
+    ngx_str_t              persist_paths[BANIP_MAX_LISTS];
+    ngx_uint_t             nlists;
 } ngx_http_banip_main_conf_t;
+
+/* Cached at the end of postconfiguration. Needed by the shm zone's init
+ * callback, which nginx invokes from ngx_init_cycle() before it repoints the
+ * global ngx_cycle at the cycle being initialized — so that global can't be
+ * used to look the main conf back up at that point.
+ */
+static ngx_http_banip_main_conf_t  *ngx_http_banip_mcf;
+
+/* ── per-location config ──────────────────────────────────────────────────── */
+
+typedef struct {
+    ngx_uint_t  list_index;
+    ngx_flag_t  is_allow;
+    ngx_uint_t  deny_status;   /* only meaningful when is_allow == 0 */
+} ngx_http_banip_rule_t;
+
+typedef struct {
+    ngx_array_t  *rules;   /* of ngx_http_banip_rule_t; NULL means "inherit" */
+} ngx_http_banip_loc_conf_t;
 
 /* ── forward declarations ─────────────────────────────────────────────────── */
 
 static ngx_int_t  ngx_http_banip_handler(ngx_http_request_t *r);
-static void      *ngx_http_banip_create_main_conf(ngx_conf_t *cf);
+static void       *ngx_http_banip_create_main_conf(ngx_conf_t *cf);
+static void       *ngx_http_banip_create_loc_conf(ngx_conf_t *cf);
+static char       *ngx_http_banip_merge_loc_conf(ngx_conf_t *cf, void *parent,
+                       void *child);
 static ngx_int_t  ngx_http_banip_postconfiguration(ngx_conf_t *cf);
 static char      *ngx_http_banip_set_socket(ngx_conf_t *cf,
                       ngx_command_t *cmd, void *conf);
-static char      *ngx_http_banip_set_persist_file(ngx_conf_t *cf,
+static char      *ngx_http_banip_add_list(ngx_conf_t *cf,
+                      ngx_command_t *cmd, void *conf);
+static char      *ngx_http_banip_use(ngx_conf_t *cf,
                       ngx_command_t *cmd, void *conf);
 static ngx_int_t  ngx_http_banip_init_zone(ngx_shm_zone_t *shm_zone,
                       void *data);
-static void       ngx_http_banip_load(ngx_http_banip_shm_t *shm,
-                      ngx_slab_pool_t *shpool, ngx_log_t *log);
+static void       ngx_http_banip_load_list(ngx_http_banip_list_shm_t *list,
+                      ngx_slab_pool_t *shpool, ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t  ngx_http_banip_init_process(ngx_cycle_t *cycle);
 static void       ngx_http_banip_exit_process(ngx_cycle_t *cycle);
 static void       ngx_http_banip_persist_handler(ngx_event_t *ev);
 static void       ngx_http_banip_persist_save(ngx_log_t *log);
+static void       ngx_http_banip_persist_save_list(ngx_http_banip_list_shm_t *list,
+                      ngx_str_t *path, ngx_log_t *log);
 static void       ngx_http_banip_init_connection(ngx_connection_t *client);
 static void       ngx_http_banip_client_handler(ngx_event_t *ev);
 static void       ngx_http_banip_write_handler(ngx_event_t *ev);
@@ -210,17 +296,25 @@ static ngx_int_t  ngx_http_banip_set_response(ngx_connection_t *client,
 
 static ngx_command_t  ngx_http_banip_commands[] = {
 
-    { ngx_string("ban_ip_socket"),
+    { ngx_string("banip_socket"),
       NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
       ngx_http_banip_set_socket,
       NGX_HTTP_MAIN_CONF_OFFSET,
       0,
       NULL },
 
-    { ngx_string("ban_ip_persist_file"),
-      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
-      ngx_http_banip_set_persist_file,
+    { ngx_string("banip_list"),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE12,
+      ngx_http_banip_add_list,
       NGX_HTTP_MAIN_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("banip_use"),
+      NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF
+                          | NGX_CONF_TAKE23,
+      ngx_http_banip_use,
+      NGX_HTTP_LOC_CONF_OFFSET,
       0,
       NULL },
 
@@ -236,8 +330,8 @@ static ngx_http_module_t  ngx_http_banip_module_ctx = {
     NULL,                                /* init main conf     */
     NULL,                                /* create srv conf    */
     NULL,                                /* merge srv conf     */
-    NULL,
-    NULL
+    ngx_http_banip_create_loc_conf,      /* create loc conf    */
+    ngx_http_banip_merge_loc_conf        /* merge loc conf     */
 };
 
 /* ── module definition ────────────────────────────────────────────────────── */
@@ -273,20 +367,45 @@ ngx_http_banip_create_main_conf(ngx_conf_t *cf)
     ngx_str_null(&mcf->socket_path);
     mcf->shm_zone = NULL;
     mcf->listener = NULL;
+    mcf->nlists = 0;
     return mcf;
 }
 
-/* ── ban_ip_socket directive ──────────────────────────────────────────────── */
+static void *
+ngx_http_banip_create_loc_conf(ngx_conf_t *cf)
+{
+    ngx_http_banip_loc_conf_t  *lcf;
+
+    lcf = ngx_pcalloc(cf->pool, sizeof(ngx_http_banip_loc_conf_t));
+    if (lcf == NULL) {
+        return NULL;
+    }
+    /* lcf->rules == NULL means "not set here" — merge inherits the parent's */
+    return lcf;
+}
+
+static char *
+ngx_http_banip_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
+{
+    ngx_http_banip_loc_conf_t  *prev = parent;
+    ngx_http_banip_loc_conf_t  *conf = child;
+
+    if (conf->rules == NULL) {
+        conf->rules = prev->rules;
+    }
+
+    return NGX_CONF_OK;
+}
+
+/* ── banip_socket directive ──────────────────────────────────────────────── */
 
 static char *
 ngx_http_banip_set_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_http_banip_main_conf_t  *mcf = conf;
     ngx_str_t                   *value;
-    ngx_shm_zone_t              *shm_zone;
     ngx_listening_t             *listener;
     struct sockaddr_un          *addr;
-    size_t                       shm_size;
 
     value = cf->args->elts;
     if (mcf->listener != NULL) {
@@ -319,50 +438,155 @@ ngx_http_banip_set_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     listener->pool_size = NGX_DEFAULT_POOL_SIZE;
     mcf->listener = listener;
 
-    /* The shared-memory zone must be large enough for the slab allocator,
-     * not just for the struct metadata.  The block size also needs room for
-     * all red-black tree nodes as dynamic bans are added at runtime.
+    /* The shared-memory zone itself is created in postconfiguration, once
+     * every "banip_list" directive (which may appear before or after this
+     * one) has been parsed and its final count is known.
      */
-    shm_size = BANIP_SHM_SIZE;
-
-    shm_zone = ngx_shared_memory_add(cf,
-                   &(ngx_str_t) ngx_string(BANIP_SHM_NAME),
-                   shm_size,
-                   &ngx_http_banip_module);
-    if (shm_zone == NULL) {
-        return NGX_CONF_ERROR;
-    }
-
-    shm_zone->init = ngx_http_banip_init_zone;
-    shm_zone->data = NULL;
-    mcf->shm_zone  = shm_zone;
 
     return NGX_CONF_OK;
 }
 
-/* ── ban_ip_persist_file directive ────────────────────────────────────────── */
+/* ── banip_list directive ────────────────────────────────────────────────── */
 
 static char *
-ngx_http_banip_set_persist_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+ngx_http_banip_add_list(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_str_t  *value;
-
-    if (ngx_http_banip_persist_path.len != 0) {
-        return "is duplicate";
-    }
+    ngx_http_banip_main_conf_t  *mcf = conf;
+    ngx_str_t                   *value;
+    ngx_uint_t                    i;
 
     value = cf->args->elts;
 
-    if (value[1].len >= BANIP_PERSIST_PATH_MAX) {
+    if (mcf->nlists >= BANIP_MAX_LISTS) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                           "banip: persist file path is too long");
+                           "banip: too many \"banip_list\" declarations "
+                           "(max %d)", BANIP_MAX_LISTS);
         return NGX_CONF_ERROR;
     }
 
-    /* cf->args elements are NUL-terminated in place by the config tokenizer,
-     * so this can be used directly as a C string later (fopen/rename).
-     */
-    ngx_http_banip_persist_path = value[1];
+    if (value[1].len == 0 || value[1].len >= BANIP_LIST_NAME_LEN) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "banip: list name \"%V\" is invalid (must be "
+                           "1-%d characters)", &value[1],
+                           BANIP_LIST_NAME_LEN - 1);
+        return NGX_CONF_ERROR;
+    }
+
+    for (i = 0; i < mcf->nlists; i++) {
+        if (mcf->list_names[i].len == value[1].len
+            && ngx_strncmp(mcf->list_names[i].data, value[1].data,
+                           value[1].len) == 0)
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "banip: duplicate list \"%V\"", &value[1]);
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    if (cf->args->nelts == 3) {
+        if (value[2].len >= BANIP_PERSIST_PATH_MAX) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "banip: persist file path is too long");
+            return NGX_CONF_ERROR;
+        }
+        /* cf->args elements are NUL-terminated in place by the config
+         * tokenizer, so this can be used directly as a C string later
+         * (fopen/rename).
+         */
+        mcf->persist_paths[mcf->nlists] = value[2];
+    }
+
+    mcf->list_names[mcf->nlists] = value[1];
+    mcf->nlists++;
+
+    return NGX_CONF_OK;
+}
+
+/* ── banip_use directive ─────────────────────────────────────────────────── */
+
+static char *
+ngx_http_banip_use(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_banip_loc_conf_t   *lcf = conf;
+    ngx_http_banip_main_conf_t  *mcf;
+    ngx_str_t                   *value;
+    ngx_http_banip_rule_t       *rule;
+    ngx_uint_t                    i, index;
+    ngx_flag_t                    is_allow;
+    ngx_uint_t                    deny_status;
+    ngx_int_t                     code;
+
+    value = cf->args->elts;
+    deny_status = NGX_HTTP_TOO_MANY_REQUESTS;
+
+    if (ngx_strcmp(value[2].data, "deny") == 0) {
+        is_allow = 0;
+
+    } else if (ngx_strcmp(value[2].data, "allow") == 0) {
+        is_allow = 1;
+
+    } else {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "banip: \"banip_use\" mode must be \"allow\" or "
+                           "\"deny\", got \"%V\"", &value[2]);
+        return NGX_CONF_ERROR;
+    }
+
+    if (cf->args->nelts == 4) {
+        if (is_allow) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "banip: \"allow\" does not take a status "
+                               "code");
+            return NGX_CONF_ERROR;
+        }
+
+        code = ngx_atoi(value[3].data, value[3].len);
+        if (code == NGX_ERROR || code > 999) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "banip: invalid status code \"%V\"",
+                               &value[3]);
+            return NGX_CONF_ERROR;
+        }
+        deny_status = (ngx_uint_t) code;
+    }
+
+    mcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_banip_module);
+
+    index = BANIP_MAX_LISTS;
+    for (i = 0; i < mcf->nlists; i++) {
+        if (mcf->list_names[i].len == value[1].len
+            && ngx_strncmp(mcf->list_names[i].data, value[1].data,
+                           value[1].len) == 0)
+        {
+            index = i;
+            break;
+        }
+    }
+
+    if (index == BANIP_MAX_LISTS) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "banip: unknown list \"%V\" — declare it with "
+                           "\"banip_list\" before this directive",
+                           &value[1]);
+        return NGX_CONF_ERROR;
+    }
+
+    if (lcf->rules == NULL) {
+        lcf->rules = ngx_array_create(cf->pool, 2,
+                                      sizeof(ngx_http_banip_rule_t));
+        if (lcf->rules == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    rule = ngx_array_push(lcf->rules);
+    if (rule == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    rule->list_index = index;
+    rule->is_allow = is_allow;
+    rule->deny_status = deny_status;
 
     return NGX_CONF_OK;
 }
@@ -372,10 +596,13 @@ ngx_http_banip_set_persist_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 static ngx_int_t
 ngx_http_banip_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 {
-    ngx_slab_pool_t       *shpool;
-    ngx_http_banip_shm_t  *shm;
+    ngx_slab_pool_t             *shpool;
+    ngx_http_banip_shm_t        *shm;
+    ngx_http_banip_main_conf_t  *mcf;
+    ngx_uint_t                    i;
 
     shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    mcf = ngx_http_banip_mcf;
 
     if (data) {
         shm = data;
@@ -386,10 +613,21 @@ ngx_http_banip_init_zone(ngx_shm_zone_t *shm_zone, void *data)
         }
 
         ngx_memzero(shm, sizeof(ngx_http_banip_shm_t));
-        ngx_rbtree_init(&shm->tree, &shm->sentinel,
-                        ngx_rbtree_insert_value);
+        shm->nlists = mcf->nlists;
 
-        ngx_http_banip_load(shm, shpool, shm_zone->shm.log);
+        for (i = 0; i < mcf->nlists; i++) {
+            ngx_rbtree_init(&shm->lists[i].tree, &shm->lists[i].sentinel,
+                            ngx_rbtree_insert_value);
+            ngx_memcpy(shm->lists[i].name, mcf->list_names[i].data,
+                      mcf->list_names[i].len);
+            shm->lists[i].name_len = mcf->list_names[i].len;
+
+            if (mcf->persist_paths[i].len != 0) {
+                ngx_http_banip_load_list(&shm->lists[i], shpool,
+                                        &mcf->persist_paths[i],
+                                        shm_zone->shm.log);
+            }
+        }
     }
 
     shm_zone->data          = shm;
@@ -398,16 +636,16 @@ ngx_http_banip_init_zone(ngx_shm_zone_t *shm_zone, void *data)
     return NGX_OK;
 }
 
-/* Reads a persisted ban list (if configured and the file exists) back into
- * a freshly-allocated tree. Runs once, in the master process, before any
- * worker forks — so no locking is needed here. Lines are "<ip> <expires>\n";
+/* Reads a persisted list (if the file exists) back into a freshly
+ * allocated tree. Runs once, in the master process, before any worker
+ * forks — so no locking is needed here. Lines are "<ip> <expires>\n";
  * malformed lines and already-expired entries are skipped. A read failure or
  * a corrupt line is logged and treated as "nothing more to load" rather than
  * failing nginx startup.
  */
 static void
-ngx_http_banip_load(ngx_http_banip_shm_t *shm, ngx_slab_pool_t *shpool,
-    ngx_log_t *log)
+ngx_http_banip_load_list(ngx_http_banip_list_shm_t *list,
+    ngx_slab_pool_t *shpool, ngx_str_t *path, ngx_log_t *log)
 {
     FILE                   *f;
     char                    line[BANIP_ENTRY_LEN + BANIP_TIME_MAX_LEN + 2];
@@ -417,11 +655,7 @@ ngx_http_banip_load(ngx_http_banip_shm_t *shm, ngx_slab_pool_t *shpool,
     ngx_uint_t              loaded;
     ngx_http_banip_node_t  *node;
 
-    if (ngx_http_banip_persist_path.len == 0) {
-        return;
-    }
-
-    f = fopen((char *) ngx_http_banip_persist_path.data, "r");
+    f = fopen((char *) path->data, "r");
     if (f == NULL) {
         return;   /* nothing persisted yet (or unreadable) — start empty */
     }
@@ -451,7 +685,7 @@ ngx_http_banip_load(ngx_http_banip_shm_t *shm, ngx_slab_pool_t *shpool,
             ngx_log_error(NGX_LOG_ERR, log, 0,
                           "banip: shared memory exhausted while loading "
                           "\"%V\", stopping early (%ui entries loaded)",
-                          &ngx_http_banip_persist_path, loaded);
+                          path, loaded);
             break;
         }
 
@@ -459,13 +693,13 @@ ngx_http_banip_load(ngx_http_banip_shm_t *shm, ngx_slab_pool_t *shpool,
         ngx_memcpy(node->ip, line, len);
         node->len = (ngx_uint_t) len;
         node->expires = expires;
-        node->node.left = &shm->sentinel;
-        node->node.right = &shm->sentinel;
-        node->node.parent = &shm->sentinel;
+        node->node.left = &list->sentinel;
+        node->node.right = &list->sentinel;
+        node->node.parent = &list->sentinel;
         ngx_rbt_red(&node->node);
         node->node.key = ngx_http_banip_hash_ip(node->ip, node->len);
-        ngx_rbtree_insert(&shm->tree, &node->node);
-        shm->count++;
+        ngx_rbtree_insert(&list->tree, &node->node);
+        list->count++;
         loaded++;
     }
 
@@ -473,8 +707,9 @@ ngx_http_banip_load(ngx_http_banip_shm_t *shm, ngx_slab_pool_t *shpool,
 
     if (loaded > 0) {
         ngx_log_error(NGX_LOG_NOTICE, log, 0,
-                      "banip: loaded %ui persisted ban(s) from \"%V\"",
-                      loaded, &ngx_http_banip_persist_path);
+                      "banip: loaded %ui persisted entr%s into \"%*s\" from "
+                      "\"%V\"", loaded, loaded == 1 ? "y" : "ies",
+                      list->name_len, list->name, path);
     }
 }
 
@@ -483,9 +718,11 @@ ngx_http_banip_load(ngx_http_banip_shm_t *shm, ngx_slab_pool_t *shpool,
 static ngx_int_t
 ngx_http_banip_postconfiguration(ngx_conf_t *cf)
 {
-    ngx_http_core_main_conf_t  *cmcf;
-    ngx_http_handler_pt        *h;
-    ngx_http_banip_main_conf_t *mcf;
+    ngx_http_core_main_conf_t   *cmcf;
+    ngx_http_handler_pt         *h;
+    ngx_http_banip_main_conf_t  *mcf;
+    ngx_shm_zone_t              *shm_zone;
+    size_t                        shm_size;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
 
@@ -496,15 +733,45 @@ ngx_http_banip_postconfiguration(ngx_conf_t *cf)
 
     *h = ngx_http_banip_handler;
 
-    if (ngx_http_banip_persist_path.len != 0) {
-        mcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_banip_module);
-        if (mcf == NULL || mcf->listener == NULL) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                "banip: \"ban_ip_persist_file\" requires \"ban_ip_socket\" "
-                "to also be configured");
-            return NGX_ERROR;
-        }
+    mcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_banip_module);
+    ngx_http_banip_mcf = mcf;
+
+    if (mcf->listener != NULL && mcf->nlists == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "banip: \"banip_socket\" is configured but no "
+                           "\"banip_list\" was declared");
+        return NGX_ERROR;
     }
+
+    if (mcf->nlists > 0 && mcf->listener == NULL) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "banip: \"banip_list\" requires \"banip_socket\" "
+                           "to also be configured");
+        return NGX_ERROR;
+    }
+
+    if (mcf->listener == NULL) {
+        return NGX_OK;   /* module not in use */
+    }
+
+    /* Sized for the slab allocator's own metadata plus the per-list shm
+     * structs, plus a fixed budget per declared list for its dynamic
+     * entries.
+     */
+    shm_size = BANIP_SHM_SIZE_BASE
+             + (size_t) mcf->nlists * BANIP_SHM_SIZE_PER_LIST;
+
+    shm_zone = ngx_shared_memory_add(cf,
+                   &(ngx_str_t) ngx_string(BANIP_SHM_NAME),
+                   shm_size,
+                   &ngx_http_banip_module);
+    if (shm_zone == NULL) {
+        return NGX_ERROR;
+    }
+
+    shm_zone->init = ngx_http_banip_init_zone;
+    shm_zone->data = NULL;
+    mcf->shm_zone  = shm_zone;
 
     return NGX_OK;
 }
@@ -517,10 +784,11 @@ static ngx_int_t
 ngx_http_banip_init_process(ngx_cycle_t *cycle)
 {
     ngx_http_banip_main_conf_t  *mcf;
+    ngx_uint_t                    i, has_persist;
 
     mcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_banip_module);
     if (mcf == NULL || mcf->socket_path.len == 0) {
-        return NGX_OK;   /* no socket configured — static bans only */
+        return NGX_OK;   /* no socket configured — module not in use */
     }
 
     /* Wire up the shm pointer for this worker. */
@@ -529,10 +797,18 @@ ngx_http_banip_init_process(ngx_cycle_t *cycle)
         ngx_http_banip_slab_pool = (ngx_slab_pool_t *) mcf->shm_zone->shm.addr;
     }
 
+    has_persist = 0;
+    for (i = 0; i < mcf->nlists; i++) {
+        if (mcf->persist_paths[i].len != 0) {
+            has_persist = 1;
+            break;
+        }
+    }
+
     /* Only one worker runs the periodic save, or every worker would write
-     * the same file at once.
+     * the same files at once.
      */
-    if (ngx_http_banip_persist_path.len != 0 && ngx_process_slot == 0) {
+    if (has_persist && ngx_process_slot == 0) {
         ngx_memzero(&ngx_http_banip_persist_event, sizeof(ngx_event_t));
         ngx_http_banip_persist_event.handler = ngx_http_banip_persist_handler;
         ngx_http_banip_persist_event.log = cycle->log;
@@ -547,7 +823,27 @@ ngx_http_banip_init_process(ngx_cycle_t *cycle)
 static void
 ngx_http_banip_exit_process(ngx_cycle_t *cycle)
 {
-    if (ngx_http_banip_persist_path.len == 0 || ngx_process_slot != 0) {
+    ngx_http_banip_main_conf_t  *mcf;
+    ngx_uint_t                    i, has_persist;
+
+    if (ngx_process_slot != 0) {
+        return;
+    }
+
+    mcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_banip_module);
+    if (mcf == NULL) {
+        return;
+    }
+
+    has_persist = 0;
+    for (i = 0; i < mcf->nlists; i++) {
+        if (mcf->persist_paths[i].len != 0) {
+            has_persist = 1;
+            break;
+        }
+    }
+
+    if (!has_persist) {
         return;
     }
 
@@ -573,13 +869,38 @@ ngx_http_banip_persist_handler(ngx_event_t *ev)
     ngx_add_timer(ev, BANIP_PERSIST_INTERVAL_MS);
 }
 
-/* Snapshots the (non-expired) ban list to "<path>.tmp" and renames it over
- * <path>, so a reader (nginx starting up, or an operator) never sees a
- * partial write. The shm lock is held only long enough to copy entries into
- * a plain heap buffer — never across the actual file I/O.
- */
 static void
 ngx_http_banip_persist_save(ngx_log_t *log)
+{
+    ngx_http_banip_main_conf_t  *mcf;
+    ngx_uint_t                    i;
+
+    if (ngx_http_banip_shm == NULL) {
+        return;
+    }
+
+    mcf = ngx_http_banip_mcf;
+    if (mcf == NULL) {
+        return;
+    }
+
+    for (i = 0; i < ngx_http_banip_shm->nlists && i < mcf->nlists; i++) {
+        if (mcf->persist_paths[i].len == 0) {
+            continue;
+        }
+        ngx_http_banip_persist_save_list(&ngx_http_banip_shm->lists[i],
+                                        &mcf->persist_paths[i], log);
+    }
+}
+
+/* Snapshots a list's (non-expired) entries to "<path>.tmp" and renames it
+ * over <path>, so a reader (nginx starting up, or an operator) never sees a
+ * partial write. The list's lock is held only long enough to copy entries
+ * into a plain heap buffer — never across the actual file I/O.
+ */
+static void
+ngx_http_banip_persist_save_list(ngx_http_banip_list_shm_t *list,
+    ngx_str_t *path, ngx_log_t *log)
 {
     u_char                 *buf, *p;
     size_t                  size;
@@ -590,30 +911,26 @@ ngx_http_banip_persist_save(ngx_log_t *log)
     FILE                   *f;
     u_char                  tmp_path[BANIP_PERSIST_PATH_MAX + sizeof(".tmp")];
 
-    if (ngx_http_banip_persist_path.len == 0 || ngx_http_banip_shm == NULL) {
-        return;
-    }
-
     now = ngx_time();
 
-    ngx_http_banip_lock(ngx_http_banip_shm);
+    ngx_http_banip_lock(list);
 
-    count = ngx_http_banip_shm->count;
+    count = list->count;
     size = count * (BANIP_ENTRY_LEN + 1 + BANIP_TIME_MAX_LEN + 1);
     buf = (count != 0) ? ngx_alloc(size, log) : NULL;
 
     if (count != 0 && buf == NULL) {
-        ngx_unlock(&ngx_http_banip_shm->lock);
+        ngx_unlock(&list->lock);
         ngx_log_error(NGX_LOG_ERR, log, 0,
-                      "banip: no memory to snapshot ban list for persisting");
+                      "banip: no memory to snapshot list \"%*s\" for "
+                      "persisting", list->name_len, list->name);
         return;
     }
 
     p = buf;
 
-    if (ngx_http_banip_shm->tree.root != &ngx_http_banip_shm->sentinel) {
-        tree_node = ngx_rbtree_min(ngx_http_banip_shm->tree.root,
-                                   &ngx_http_banip_shm->sentinel);
+    if (list->tree.root != &list->sentinel) {
+        tree_node = ngx_rbtree_min(list->tree.root, &list->sentinel);
         while (tree_node != NULL) {
             found = ngx_rbtree_data(tree_node, ngx_http_banip_node_t, node);
 
@@ -624,22 +941,20 @@ ngx_http_banip_persist_save(ngx_log_t *log)
                 *p++ = '\n';
             }
 
-            tree_node = ngx_rbtree_next(&ngx_http_banip_shm->tree, tree_node);
+            tree_node = ngx_rbtree_next(&list->tree, tree_node);
         }
     }
 
-    ngx_unlock(&ngx_http_banip_shm->lock);
+    ngx_unlock(&list->lock);
 
-    ngx_memcpy(tmp_path, ngx_http_banip_persist_path.data,
-              ngx_http_banip_persist_path.len);
-    ngx_memcpy(tmp_path + ngx_http_banip_persist_path.len, ".tmp",
-              sizeof(".tmp"));   /* includes the NUL */
+    ngx_memcpy(tmp_path, path->data, path->len);
+    ngx_memcpy(tmp_path + path->len, ".tmp", sizeof(".tmp"));   /* incl. NUL */
 
     f = fopen((char *) tmp_path, "wb");
     if (f == NULL) {
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
-                      "banip: failed to open \"%s\" for persisting bans",
-                      tmp_path);
+                      "banip: failed to open \"%s\" for persisting list "
+                      "entries", tmp_path);
         if (buf != NULL) {
             ngx_free(buf);
         }
@@ -648,8 +963,8 @@ ngx_http_banip_persist_save(ngx_log_t *log)
 
     if (p != buf && fwrite(buf, 1, (size_t) (p - buf), f) != (size_t) (p - buf)) {
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
-                      "banip: short write while persisting bans to \"%s\"",
-                      tmp_path);
+                      "banip: short write while persisting list entries to "
+                      "\"%s\"", tmp_path);
         fclose(f);
         if (buf != NULL) {
             ngx_free(buf);
@@ -662,12 +977,10 @@ ngx_http_banip_persist_save(ngx_log_t *log)
         ngx_free(buf);
     }
 
-    if (rename((char *) tmp_path, (char *) ngx_http_banip_persist_path.data)
-        != 0)
-    {
+    if (rename((char *) tmp_path, (char *) path->data) != 0) {
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       "banip: failed to rename \"%s\" to \"%V\"",
-                      tmp_path, &ngx_http_banip_persist_path);
+                      tmp_path, path);
     }
 }
 
@@ -704,9 +1017,9 @@ ngx_http_banip_init_connection(ngx_connection_t *client)
 /*
  * Protocol (line-oriented; a connection may carry one command or a burst of
  * several, each answered in turn):
- *   +<ip>   ban
- *   -<ip>   unban
- *   list    dump all dynamic bans, one per line
+ *   +<list>,<ip>   add
+ *   -<list>,<ip>   remove
+ *   list <list>    dump a list's dynamic entries, one per line
  */
 static void
 ngx_http_banip_client_handler(ngx_event_t *ev)
@@ -848,10 +1161,11 @@ ngx_http_banip_close_client(ngx_connection_t *client)
 static void
 ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
 {
-    char                  *ip;
-    ngx_http_banip_node_t *node, *found;
-    ngx_rbtree_node_t     *tree_node;
-    size_t                  response_len;
+    char                       *ip, *comma;
+    size_t                       list_name_len, ip_len;
+    ngx_http_banip_node_t      *node, *found;
+    ngx_http_banip_list_shm_t  *list;
+    size_t                       response_len;
 
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
         n--;
@@ -863,104 +1177,122 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
         return;
     }
 
-    if (buf[0] == '+') {
-        ip = buf + 1;
-        if (strlen(ip) == 0 || strlen(ip) >= BANIP_ENTRY_LEN) {
+    if (buf[0] == '+' || buf[0] == '-') {
+        comma = strchr(buf + 1, ',');
+        if (comma == NULL) {
+            (void) ngx_http_banip_reply(client,
+                       "ERR expected +<list>,<ip> or -<list>,<ip>\n");
+            return;
+        }
+
+        list_name_len = (size_t) (comma - (buf + 1));
+        ip = comma + 1;
+        ip_len = strlen(ip);
+
+        if (list_name_len == 0 || list_name_len >= BANIP_LIST_NAME_LEN) {
+            (void) ngx_http_banip_reply(client, "ERR invalid list name\n");
+            return;
+        }
+
+        if (ip_len == 0 || ip_len >= BANIP_ENTRY_LEN) {
             (void) ngx_http_banip_reply(client, "ERR invalid ip\n");
             return;
         }
 
-        ngx_http_banip_lock(ngx_http_banip_shm);
+        list = ngx_http_banip_find_list((u_char *) (buf + 1), list_name_len);
+        if (list == NULL) {
+            (void) ngx_http_banip_reply(client, "ERR unknown list\n");
+            return;
+        }
 
-        found = ngx_http_banip_lookup(ngx_http_banip_shm,
-                                     (u_char *) ip, strlen(ip));
+        if (buf[0] == '+') {
+            ngx_http_banip_lock(list);
 
-        if (found != NULL) {
-            /* already banned: re-banning refreshes the expiry */
-            found->expires = ngx_time() + BANIP_TTL_SEC;
+            found = ngx_http_banip_lookup(list, (u_char *) ip, ip_len);
 
-        } else {
-            node = ngx_slab_alloc(ngx_http_banip_slab_pool,
-                                  sizeof(ngx_http_banip_node_t));
-            if (node == NULL) {
-                ngx_unlock(&ngx_http_banip_shm->lock);
-                (void) ngx_http_banip_reply(client, "ERR no memory\n");
-                return;
+            if (found != NULL) {
+                /* already in the list: re-adding refreshes the expiry */
+                found->expires = ngx_time() + BANIP_TTL_SEC;
+
+            } else {
+                node = ngx_slab_alloc(ngx_http_banip_slab_pool,
+                                      sizeof(ngx_http_banip_node_t));
+                if (node == NULL) {
+                    ngx_unlock(&list->lock);
+                    (void) ngx_http_banip_reply(client, "ERR no memory\n");
+                    return;
+                }
+
+                ngx_memzero(node, sizeof(*node));
+                ngx_memcpy(node->ip, ip, ip_len);
+                node->len = (ngx_uint_t) ip_len;
+                node->expires = ngx_time() + BANIP_TTL_SEC;
+                node->node.left = &list->sentinel;
+                node->node.right = &list->sentinel;
+                node->node.parent = &list->sentinel;
+                ngx_rbt_red(&node->node);
+                node->node.key = ngx_http_banip_hash_ip(node->ip, node->len);
+                ngx_rbtree_insert(&list->tree, &node->node);
+                list->count++;
             }
 
-            ngx_memzero(node, sizeof(*node));
-            ngx_memcpy(node->ip, ip, strlen(ip));
-            node->len = (ngx_uint_t) strlen(ip);
-            node->expires = ngx_time() + BANIP_TTL_SEC;
-            node->node.left = &ngx_http_banip_shm->sentinel;
-            node->node.right = &ngx_http_banip_shm->sentinel;
-            node->node.parent = &ngx_http_banip_shm->sentinel;
-            ngx_rbt_red(&node->node);
-            node->node.key = ngx_http_banip_hash_ip(node->ip, node->len);
-            ngx_rbtree_insert(&ngx_http_banip_shm->tree, &node->node);
-            ngx_http_banip_shm->count++;
+            ngx_unlock(&list->lock);
+            (void) ngx_http_banip_reply(client, "OK\n");
+
+        } else {
+            ngx_http_banip_lock(list);
+
+            found = ngx_http_banip_lookup(list, (u_char *) ip, ip_len);
+
+            if (found != NULL) {
+                ngx_http_banip_evict(list, found);
+            }
+
+            ngx_unlock(&list->lock);
+            (void) ngx_http_banip_reply(client, "OK\n");
         }
 
-        ngx_unlock(&ngx_http_banip_shm->lock);
-        (void) ngx_http_banip_reply(client, "OK\n");
-
-    } else if (buf[0] == '-') {
-        ip = buf + 1;
-        if (strlen(ip) == 0 || strlen(ip) >= BANIP_ENTRY_LEN) {
-            (void) ngx_http_banip_reply(client, "ERR invalid ip\n");
-            return;
-        }
-
-        ngx_http_banip_lock(ngx_http_banip_shm);
-
-        found = ngx_http_banip_lookup(ngx_http_banip_shm,
-                                     (u_char *) ip, strlen(ip));
-
-        if (found != NULL) {
-            ngx_http_banip_evict(ngx_http_banip_shm, found);
-        }
-
-        ngx_unlock(&ngx_http_banip_shm->lock);
-        (void) ngx_http_banip_reply(client, "OK\n");
-
-    } else if (ngx_strncmp(buf, "list", sizeof("list") - 1) == 0) {
+    } else if (n > 5 && ngx_strncmp(buf, "list ", 5) == 0) {
         /* Snapshot the count, allocate, and walk the tree all under one
          * uninterrupted lock hold so the count can't change out from
          * under the buffer we sized for it — ngx_pnalloc() against the
          * connection's own pool is a pointer bump, not worth releasing
-         * the shm lock for. Built into a scratch buffer and appended via
+         * the lock for. Built into a scratch buffer and appended via
          * ngx_http_banip_set_response() so an earlier command's reply
          * (from the same burst on this connection) isn't clobbered.
          */
         u_char  *list_buf;
         size_t   list_len;
 
-        ngx_http_banip_lock(ngx_http_banip_shm);
+        list = ngx_http_banip_find_list((u_char *) (buf + 5), n - 5);
+        if (list == NULL) {
+            (void) ngx_http_banip_reply(client, "ERR unknown list\n");
+            return;
+        }
 
-        response_len = ngx_http_banip_shm->count * BANIP_ENTRY_LEN;
+        ngx_http_banip_lock(list);
+
+        response_len = list->count * BANIP_ENTRY_LEN;
         list_buf = (response_len != 0)
                        ? ngx_pnalloc(client->pool, response_len) : NULL;
         if (list_buf == NULL && response_len != 0) {
-            ngx_unlock(&ngx_http_banip_shm->lock);
+            ngx_unlock(&list->lock);
             (void) ngx_http_banip_reply(client, "ERR no memory\n");
             return;
         }
         list_len = 0;
 
-        if (ngx_http_banip_shm->tree.root
-            != &ngx_http_banip_shm->sentinel)
-        {
-            ngx_rbtree_node_t  *next;
+        if (list->tree.root != &list->sentinel) {
+            ngx_rbtree_node_t  *tree_node, *next;
             time_t               now = ngx_time();
 
-            tree_node = ngx_rbtree_min(ngx_http_banip_shm->tree.root,
-                                      &ngx_http_banip_shm->sentinel);
+            tree_node = ngx_rbtree_min(list->tree.root, &list->sentinel);
             while (tree_node != NULL) {
                 found = ngx_rbtree_data(tree_node, ngx_http_banip_node_t, node);
-                next = ngx_rbtree_next(&ngx_http_banip_shm->tree, tree_node);
+                next = ngx_rbtree_next(&list->tree, tree_node);
 
                 if (found->expires <= now) {
-                    ngx_http_banip_evict(ngx_http_banip_shm, found);
+                    ngx_http_banip_evict(list, found);
                 } else {
                     ngx_memcpy(list_buf + list_len, found->ip, found->len);
                     list_len += found->len;
@@ -971,7 +1303,7 @@ ngx_http_banip_handle_command(ngx_connection_t *client, char *buf, size_t n)
             }
         }
 
-        ngx_unlock(&ngx_http_banip_shm->lock);
+        ngx_unlock(&list->lock);
 
         (void) ngx_http_banip_set_response(client, list_buf, list_len);
 
@@ -1018,35 +1350,58 @@ ngx_http_banip_set_response(ngx_connection_t *client, const u_char *response,
 static ngx_int_t
 ngx_http_banip_handler(ngx_http_request_t *r)
 {
-    ngx_str_t                  client_addr;
-    ngx_http_banip_node_t     *found;
-
-    client_addr = r->connection->addr_text;
+    ngx_http_banip_loc_conf_t  *lcf;
+    ngx_http_banip_rule_t      *rules;
+    ngx_http_banip_list_shm_t  *list;
+    ngx_http_banip_node_t      *found;
+    ngx_str_t                    client_addr;
+    ngx_uint_t                   i, any_allow, matched_allow;
 
     if (ngx_http_banip_shm == NULL) {
         return NGX_DECLINED;
     }
 
-    /* Check dynamic ban list from shared memory. count is read under the
-     * lock (not as an unlocked fast-path check) so a ban added by another
-     * worker can't be missed for this request.
-     */
-    ngx_http_banip_lock(ngx_http_banip_shm);
-
-    if (ngx_http_banip_shm->count == 0) {
-        ngx_unlock(&ngx_http_banip_shm->lock);
+    lcf = ngx_http_get_module_loc_conf(r, ngx_http_banip_module);
+    if (lcf == NULL || lcf->rules == NULL || lcf->rules->nelts == 0) {
         return NGX_DECLINED;
     }
 
-    found = ngx_http_banip_lookup(ngx_http_banip_shm,
-                                  client_addr.data, client_addr.len);
-    if (found != NULL) {
-        ngx_unlock(&ngx_http_banip_shm->lock);
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "banip: dynamic block %V", &client_addr);
-        return NGX_HTTP_TOO_MANY_REQUESTS;
+    client_addr = r->connection->addr_text;
+    rules = lcf->rules->elts;
+    any_allow = 0;
+    matched_allow = 0;
+
+    for (i = 0; i < lcf->rules->nelts; i++) {
+        list = &ngx_http_banip_shm->lists[rules[i].list_index];
+
+        ngx_http_banip_lock(list);
+        found = (list->count != 0)
+                    ? ngx_http_banip_lookup(list, client_addr.data,
+                                            client_addr.len)
+                    : NULL;
+        ngx_unlock(&list->lock);
+
+        if (rules[i].is_allow) {
+            any_allow = 1;
+            if (found != NULL) {
+                matched_allow = 1;
+            }
+
+        } else if (found != NULL) {
+            ngx_log_debug4(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                           "banip: %V blocked by deny-list \"%*s\" (status %ui)",
+                           &client_addr, list->name_len, list->name,
+                           rules[i].deny_status);
+            return rules[i].deny_status;
+        }
     }
 
-    ngx_unlock(&ngx_http_banip_shm->lock);
+    if (any_allow && !matched_allow) {
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "banip: %V not present in any allow-list",
+                       &client_addr);
+        return NGX_HTTP_FORBIDDEN;
+    }
+
     return NGX_DECLINED;
 }

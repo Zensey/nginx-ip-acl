@@ -1,0 +1,55 @@
+IMAGE      := nginx-banip-c
+CONTAINER  := nginx-banip-c
+PORT       := 8000
+SOCK       := /tmp/banip.sock
+
+.PHONY: build build-nocache run stop logs shell smoke export clean rebuild
+
+## Build the Docker image (cached).
+build:
+	docker buildx build --progress=plain -t $(IMAGE) .
+
+build-so:
+	docker buildx build --no-cache --progress=plain -t nginx-banip-c .
+	docker create --name nginx-banip-c-extract nginx-banip-c
+	docker cp nginx-banip-c-extract:/etc/nginx/modules/ngx_http_banip_module.so .
+	docker rm nginx-banip-c-extract
+
+## Build the Docker image from scratch, no layer cache.
+build-nocache:
+	docker buildx build --no-cache --progress=plain -t $(IMAGE) .
+
+## Run the image, publishing the HTTP port. Foreground; Ctrl-C to stop.
+run: stop
+	docker run --rm -p $(PORT):$(PORT) --name $(CONTAINER) $(IMAGE)
+
+## Stop and remove a running container, if any.
+stop:
+	-docker rm -f $(CONTAINER) >/dev/null 2>&1
+
+## Tail the running container's nginx logs.
+logs:
+	docker logs -f $(CONTAINER)
+
+## Open a shell in the running container.
+shell:
+	docker exec -it $(CONTAINER) sh
+
+## Exercise the module over the control socket + HTTP against a running container.
+smoke:
+	docker exec $(CONTAINER) sh -c "printf '+blacklist,172.17.0.1\n' | nc -U $(SOCK)"
+	docker exec $(CONTAINER) sh -c "printf 'list blacklist\n' | nc -U $(SOCK)"
+	curl -sv --interface 192.168.1.100 http://127.0.0.1:$(PORT)/ || true
+	curl -sv http://127.0.0.1:$(PORT)/ || true
+
+## Extract just the compiled .so to the repo root, without keeping a container around.
+export:
+	docker build --target export --output type=local,dest=. .
+
+## Remove the built image, any stopped container, and the extracted .so.
+clean: stop
+	-docker rmi $(IMAGE) >/dev/null 2>&1
+	-rm -f ngx_http_banip_module.so
+
+## build-nocache + export in one shot.
+rebuild: build-nocache export

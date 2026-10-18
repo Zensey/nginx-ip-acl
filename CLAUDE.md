@@ -4,9 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An NGINX dynamic module (single C file, `ngx_http_banip_module.c`) that returns
-HTTP 403 to requests from banned IPs. Bans are managed at runtime over a Unix
-socket and shared across all worker processes via an nginx shared-memory zone.
+An NGINX dynamic module (single C file, `ngx_http_banip_module.c`) that checks
+requests against one or more named IP lists, usable per server/location as a
+blacklist (`deny`) or whitelist (`allow`). List membership is managed at
+runtime over a Unix socket and shared across all worker processes via an
+nginx shared-memory zone.
 
 ## Build & run
 
@@ -40,11 +42,11 @@ cp objs/ngx_http_banip_module.so /etc/nginx/modules/
 docker buildx build --no-cache --progress=plain -t nginx-banip-c .
 docker run --rm -p 8000:8000 --name nginx-banip-c nginx-banip-c
 
-docker exec nginx-banip-c sh -c "printf '+172.17.0.1\n' | nc -U /tmp/banip.sock"
-docker exec nginx-banip-c sh -c "printf 'list\n' | nc -U /tmp/banip.sock"
+docker exec nginx-banip-c sh -c "printf '+blacklist,172.17.0.1\n' | nc -U /tmp/banip.sock"
+docker exec nginx-banip-c sh -c "printf 'list blacklist\n' | nc -U /tmp/banip.sock"
 
-curl -v --interface 192.168.1.100 http://127.0.0.1:8000/   # banned IP -> 403
-curl -v http://127.0.0.1:8000/                              # non-banned -> 200/404
+curl -v --interface 192.168.1.100 http://127.0.0.1:8000/   # blacklisted IP -> 429
+curl -v http://127.0.0.1:8000/                              # non-listed IP -> 200/404
 ```
 
 To pull just the compiled `.so` onto the host without running a container,
@@ -65,41 +67,68 @@ LF to source the `config` file.
 Everything lives in `ngx_http_banip_module.c`. Key pieces, in the order
 you'll need them to trace a request or a socket command:
 
-- **Directive**: `ban_ip_socket <path>;` — `NGX_HTTP_MAIN_CONF`-only. Creates
-  an nginx-managed Unix domain socket listener (`ngx_create_listening`) and a
-  shared-memory zone (`banip_shm`, 128 KiB) sized to hold the slab allocator's
-  metadata plus every dynamic ban node.
+- **Directives** (all `NGX_HTTP_MAIN_CONF`):
+  - `banip_socket <path>;` — creates an nginx-managed Unix domain socket
+    listener (`ngx_create_listening`) for runtime control.
+  - `banip_list <name> [<persist_file>];` — declares one named list; repeat
+    for as many lists as needed (up to `BANIP_MAX_LISTS`, 32). The shared-
+    memory zone (`banip_shm`) is created in `ngx_http_banip_postconfiguration`,
+    once every `banip_list` directive has been parsed, sized
+    `BANIP_SHM_SIZE_BASE + nlists * BANIP_SHM_SIZE_PER_LIST`.
+  - `banip_use <name> deny [<status>] | allow;` — server/location directive
+    (repeatable) that wires a declared list into that block's access check
+    as a blacklist (`deny`, 429 by default) or whitelist (`allow`, 403).
+    `deny <status>;` (e.g. `deny 444;`) overrides the status returned for
+    that rule's match instead of the 429 default — `<status>` is validated
+    at config time (numeric, ≤ 999) by `ngx_http_banip_use`; `allow` never
+    takes a status argument. Stored per-location (`NGX_HTTP_LOC_CONF`) and
+    inherited down from `http`/`server` when a location sets none of its
+    own, same pattern as `ngx_http_access_module`'s `allow`/`deny`.
 
-- **Shared state** (`ngx_http_banip_shm_t`): an atomic spinlock, a count, and
-  a red-black tree, all allocated from the zone's nginx slab pool
+- **Shared state** (`ngx_http_banip_shm_t`): a fixed array of per-list
+  `ngx_http_banip_list_shm_t` (own atomic spinlock, count, red-black tree and
+  name), all allocated from the zone's nginx slab pool
   (`ngx_slab_alloc`/`ngx_slab_free`) so every worker process sees the same
-  tree. All reads/writes to it go through `ngx_http_banip_lock`/`ngx_unlock`.
+  trees. Each list's reads/writes go through its own
+  `ngx_http_banip_lock`/`ngx_unlock`, so independent lists never contend.
 
-- **Ban nodes** (`ngx_http_banip_node_t`): rbtree node + IP text + length +
-  `expires` (a `time_t`). The rbtree key is `ngx_crc32_long` of the IP
-  string; `ngx_http_banip_lookup` walks by key and breaks hash collisions by
-  scanning the matched key's left subtree for an exact string match.
+- **Entry nodes** (`ngx_http_banip_node_t`): rbtree node + IP text + length +
+  `expires` (a `time_t`), one per list's tree. The rbtree key is
+  `ngx_crc32_long` of the IP string; `ngx_http_banip_lookup` walks by key and
+  breaks hash collisions by scanning the matched key's left subtree for an
+  exact string match.
 
-- **Expiry**: bans auto-expire 1 hour after being set (`BANIP_TTL_SEC`).
-  Re-sending `+<ip>` for an already-banned IP refreshes its expiry rather
-  than erroring. There's no background sweep — `ngx_http_banip_lookup`
-  evicts an expired node the instant it's matched (via
-  `ngx_http_banip_evict`), and the `list` command evicts expired nodes as it
+- **Expiry**: entries auto-expire 1 hour after being added (`BANIP_TTL_SEC`).
+  Re-sending `+<list>,<ip>` for an IP already in the list refreshes its
+  expiry rather than erroring. There's no background sweep —
+  `ngx_http_banip_lookup` evicts an expired node the instant it's matched
+  (via `ngx_http_banip_evict`), and `list <name>` evicts expired nodes as it
   walks the tree instead of returning them.
 
 - **Access control**: `ngx_http_banip_handler`, registered in
-  `ngx_http_banip_postconfiguration` at `NGX_HTTP_ACCESS_PHASE`, compares
-  `r->connection->addr_text` (plain byte-exact string match, so it handles
-  IPv4 and IPv6 uniformly) against the shared tree and returns
-  `NGX_HTTP_FORBIDDEN` on a match.
+  `ngx_http_banip_postconfiguration` at `NGX_HTTP_ACCESS_PHASE`, reads the
+  matched location's `banip_use` rules and compares `r->connection->addr_text`
+  (plain byte-exact string match, so it handles IPv4 and IPv6 uniformly)
+  against each rule's list. Any `deny`-list match returns that rule's
+  `deny_status` (429 unless overridden via `deny <status>;`) immediately;
+  otherwise, if at least one `allow`-list is configured, the client must
+  match at least one of them or the request gets `NGX_HTTP_FORBIDDEN` (403).
+  Note that `ACCESS_PHASE` runs after `REWRITE_PHASE`, so a location whose
+  response comes from a bare `return` directive never reaches this handler
+  at all (same as core `allow`/`deny`) — `banip_use` only has an effect on
+  locations whose content is produced by phases at or after `ACCESS_PHASE`
+  (e.g. `root`, `proxy_pass`).
 
-- **Socket protocol** (`ngx_http_banip_handle_command`): line-based, one
-  command per connection, wired into nginx's own event loop via
-  `client->read->handler` / `client->write->handler` (not a separate
-  thread):
-  - `+<ip>` — ban (or refresh TTL if already banned)
-  - `-<ip>` — unban
-  - `list` — dump all current bans, one IP per line
+- **Socket protocol** (`ngx_http_banip_handle_command`): line-based, a
+  connection may carry a burst of several commands each answered in turn,
+  wired into nginx's own event loop via `client->read->handler` /
+  `client->write->handler` (not a separate thread):
+  - `+<list>,<ip>` — add (or refresh TTL if already present)
+  - `-<list>,<ip>` — remove
+  - `list <list>` — dump that list's current entries, one IP per line
+
+  `<list>` must be a name declared with `banip_list`; unknown list names get
+  `ERR unknown list`.
 
 ## Docker image structure
 
@@ -116,5 +145,74 @@ Three-stage `Dockerfile`:
    `/etc/nginx/modules/` and `nginx.conf` into place; this is the stage built
    by a plain `docker build -t ... .`.
 
-`nginx.conf` loads the module and wires `ban_ip_socket /tmp/banip.sock;` at
-the `http {}` level, listening on port 8000.
+`nginx.conf` loads the module, wires `banip_socket /tmp/banip.sock;` at the
+`http {}` level, declares a `blacklist` and a `whitelist` list, and applies
+them (`deny`/`allow`) to a `server {}` listening on port 8000.
+
+
+
+# CLAUDE.md
+
+Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-specific instructions as needed.
+
+**Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
+
+## 1. Think Before Coding
+
+**Don't assume. Don't hide confusion. Surface tradeoffs.**
+
+Before implementing:
+- State your assumptions explicitly. If uncertain, ask.
+- If multiple interpretations exist, present them - don't pick silently.
+- If a simpler approach exists, say so. Push back when warranted.
+- If something is unclear, stop. Name what's confusing. Ask.
+
+## 2. Simplicity First
+
+**Minimum code that solves the problem. Nothing speculative.**
+
+- No features beyond what was asked.
+- No abstractions for single-use code.
+- No "flexibility" or "configurability" that wasn't requested.
+- No error handling for impossible scenarios.
+- If you write 200 lines and it could be 50, rewrite it.
+
+Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
+
+## 3. Surgical Changes
+
+**Touch only what you must. Clean up only your own mess.**
+
+When editing existing code:
+- Don't "improve" adjacent code, comments, or formatting.
+- Don't refactor things that aren't broken.
+- Match existing style, even if you'd do it differently.
+- If you notice unrelated dead code, mention it - don't delete it.
+
+When your changes create orphans:
+- Remove imports/variables/functions that YOUR changes made unused.
+- Don't remove pre-existing dead code unless asked.
+
+The test: Every changed line should trace directly to the user's request.
+
+## 4. Goal-Driven Execution
+
+**Define success criteria. Loop until verified.**
+
+Transform tasks into verifiable goals:
+- "Add validation" → "Write tests for invalid inputs, then make them pass"
+- "Fix the bug" → "Write a test that reproduces it, then make it pass"
+- "Refactor X" → "Ensure tests pass before and after"
+
+For multi-step tasks, state a brief plan:
+```
+1. [Step] → verify: [check]
+2. [Step] → verify: [check]
+3. [Step] → verify: [check]
+```
+
+Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
+
+---
+
+**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.

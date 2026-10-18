@@ -1,44 +1,75 @@
 # nginx-banip
 
-NGINX dynamic module that
-ban specific IP addresses, returning **HTTP 403 Forbidden** to any request from a
-banned IP.
+NGINX dynamic module that checks requests against one or more named IP lists,
+usable per server/location as a blacklist (**HTTP 429**) or a whitelist
+(**HTTP 403**).
 
 ---
 
-### Dynamic bans from a Unix socket
-
-The module supports a runtime socket controller:
+### Named lists, managed at runtime over a Unix socket
 
 ```nginx
 http {
-    ban_ip_socket /tmp/banip.sock;
+    banip_socket /tmp/banip.sock;
+
+    banip_list blacklist;
+    banip_list whitelist;
 
     server {
         listen 8000;
+
+        banip_use blacklist deny;    # 429 if the client IP is in "blacklist"
+
         location / {
+            root /usr/share/nginx/html;
+        }
+
+        location /admin/ {
+            # A location's own banip_use rules replace its parent's rather
+            # than merging with them (same as core allow/deny) — repeat the
+            # blacklist here too since we want both to apply.
+            banip_use blacklist deny;
+            banip_use whitelist allow;   # 403 unless the client IP is in "whitelist"
+            root /usr/share/nginx/html;
+        }
+
+        location /quiet/ {
+            # deny <status>; overrides the default 429 for this rule —
+            # 444 is nginx's own "close the connection, no response" code.
+            banip_use blacklist deny 444;
             root /usr/share/nginx/html;
         }
     }
 }
 ```
 
-Commands sent over the socket are line-based:
+`banip_use` is repeatable within a server/location block; any `deny`-list
+match blocks the request, and if at least one `allow`-list is configured the
+client must match at least one of them. A location with no `banip_use` of
+its own inherits its server's rules.
+
+`banip_use` only takes effect on locations whose response is produced at or
+after the access phase (e.g. `root`, `proxy_pass`). A location that responds
+via a bare `return` directive is handled during the earlier rewrite phase and
+never reaches `banip_use` at all — same as it would bypass core `allow`/`deny`.
+
+Commands sent over the socket are line-based and address a list by name:
 
 ```sh
-echo '+1.2.3.4' | nc -U /tmp/banip.sock
+echo '+blacklist,1.2.3.4' | nc -U /tmp/banip.sock
 # OK
-echo 'list' | nc -U /tmp/banip.sock
+echo 'list blacklist' | nc -U /tmp/banip.sock
 # 1.2.3.4
-echo '-1.2.3.4' | nc -U /tmp/banip.sock
+echo '-blacklist,1.2.3.4' | nc -U /tmp/banip.sock
 # OK
 ```
 
-Dynamic bans auto-expire **1 hour** after they're set. Re-sending `+<ip>` for an
-already-banned IP refreshes its expiry back to a full hour. There's no
-background sweep — expired entries are evicted lazily, the moment they're next
-checked (an incoming request, a `list`, or another `+`/`-` on that IP), but
-they stop blocking requests immediately once expired regardless.
+Dynamic entries auto-expire **1 hour** after they're added. Re-sending
+`+<list>,<ip>` for an IP already in the list refreshes its expiry back to a
+full hour. There's no background sweep — expired entries are evicted lazily,
+the moment they're next checked (an incoming request, a `list <name>`, or
+another `+`/`-` on that IP), but they stop blocking requests immediately once
+expired regardless.
 
 
 ---
@@ -47,10 +78,9 @@ they stop blocking requests immediately once expired regardless.
 
 The C module follows the standard NGINX module pattern:
 
-- **`ngx_http_banip_loc_conf_t`** — per-location config holding an `ngx_array_t` of `ngx_str_t` banned addresses.
-- **`ngx_http_banip_set`** — directive callback; copies the raw IP string into the pool array.
-- **`ngx_http_banip_merge_loc_conf`** — prepends parent bans to child block bans so inheritance works across `http {}` → `server {}` → `location {}`.
-- **`ngx_http_banip_handler`** — registered at `NGX_HTTP_ACCESS_PHASE`; compares `r->connection->addr_text` against each entry and returns `NGX_HTTP_FORBIDDEN` (403) on a match.
+- **`ngx_http_banip_shm_t`** — shared-memory state: an array of named lists, each with its own spinlock, count and red-black tree of IPs, shared across all worker processes.
+- **`ngx_http_banip_loc_conf_t`** — per-location config holding an `ngx_array_t` of `banip_use` rules (which list, allow/deny, and the deny status), inherited from the parent block when a location sets none of its own.
+- **`ngx_http_banip_handler`** — registered at `NGX_HTTP_ACCESS_PHASE`; compares `r->connection->addr_text` against each rule's list and returns that rule's status (429 by default, or whatever `deny <status>;` set) on a deny-list match, or `NGX_HTTP_FORBIDDEN` (403) if allow-lists are configured and none of them match.
 
 Comparison is a plain byte-exact string match on the text representation, which
 handles both IPv4 (`"1.2.3.4"`) and IPv6 (`"::1"`, `"2001:db8::1"`) transparently.
@@ -65,7 +95,7 @@ tar xf nginx-1.25.3.tar.gz
 cd nginx-1.25.3
 
 # 2. Configure with --with-compat and point at the module directory.
-./configure --with-compat --add-dynamic-module=/path/to/nginx-banip/c
+./configure --with-compat --add-dynamic-module=/path/to/nginx-banip
 make modules
 
 # 3. The .so is at:
@@ -98,8 +128,8 @@ docker cp nginx-banip-c:/etc/nginx/modules/ngx_http_banip_module.so .
 
 ### Testing
 ```sh
-docker exec nginx-banip-c sh -c "echo '+172.17.0.1\n' | nc -U /tmp/banip.sock"
-docker exec nginx-banip-c sh -c "echo 'list\n' | nc -U /tmp/banip.sock"
+docker exec nginx-banip-c sh -c "echo '+blacklist,172.17.0.1\n' | nc -U /tmp/banip.sock"
+docker exec nginx-banip-c sh -c "echo 'list blacklist\n' | nc -U /tmp/banip.sock"
 ```
 
 To copy just the built `.so` out to the host (no running container needed):
