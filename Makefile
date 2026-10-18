@@ -1,7 +1,7 @@
-IMAGE      := nginx-banip-c
-CONTAINER  := nginx-banip-c
+IMAGE      := nginx-ipacl-c
+CONTAINER  := nginx-ipacl-c
 PORT       := 8000
-SOCK       := /tmp/banip.sock
+SOCK       := /tmp/ip_acl.sock
 
 .PHONY: build build-nocache run stop logs shell smoke export clean rebuild
 
@@ -10,10 +10,10 @@ build:
 	docker buildx build --progress=plain -t $(IMAGE) .
 
 build-so:
-	docker buildx build --no-cache --progress=plain -t nginx-banip-c .
-	docker create --name nginx-banip-c-extract nginx-banip-c
-	docker cp nginx-banip-c-extract:/etc/nginx/modules/ngx_http_banip_module.so .
-	docker rm nginx-banip-c-extract
+	docker buildx build --no-cache --progress=plain -t nginx-ip_acl-c .
+	docker create --name nginx-ip_acl-c-extract nginx-ip_acl-c
+	docker cp nginx-ipacl-c-extract:/etc/nginx/modules/ngx_http_ip_acl_module.so .
+	docker rm nginx-ipacl-c-extract
 
 ## Build the Docker image from scratch, no layer cache.
 build-nocache:
@@ -49,7 +49,7 @@ export:
 ## Remove the built image, any stopped container, and the extracted .so.
 clean: stop
 	-docker rmi $(IMAGE) >/dev/null 2>&1
-	-rm -f ngx_http_banip_module.so
+	-rm -f ngx_http_ip_acl_module.so
 
 ## build-nocache + export in one shot.
 rebuild: build-nocache export

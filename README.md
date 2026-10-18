@@ -10,48 +10,48 @@ usable per server/location as a blacklist (**HTTP 429**) or a whitelist
 
 ```nginx
 http {
-    banip_socket /tmp/banip.sock;
+    ip_acl_socket /tmp/banip.sock;
 
-    banip_list blacklist;
-    banip_list whitelist;
+    ip_acl_list blacklist;
+    ip_acl_list whitelist;
 
     server {
         listen 8000;
 
-        banip_use blacklist deny;    # 429 if the client IP is in "blacklist"
+        ip_acl_use blacklist deny;    # 429 if the client IP is in "blacklist"
 
         location / {
             root /usr/share/nginx/html;
         }
 
         location /admin/ {
-            # A location's own banip_use rules replace its parent's rather
+            # A location's own ip_acl_use rules replace its parent's rather
             # than merging with them (same as core allow/deny) — repeat the
             # blacklist here too since we want both to apply.
-            banip_use blacklist deny;
-            banip_use whitelist allow;   # 403 unless the client IP is in "whitelist"
+            ip_acl_use blacklist deny;
+            ip_acl_use whitelist allow;   # 403 unless the client IP is in "whitelist"
             root /usr/share/nginx/html;
         }
 
         location /quiet/ {
             # deny <status>; overrides the default 429 for this rule —
             # 444 is nginx's own "close the connection, no response" code.
-            banip_use blacklist deny 444;
+            ip_acl_use blacklist deny 444;
             root /usr/share/nginx/html;
         }
     }
 }
 ```
 
-`banip_use` is repeatable within a server/location block; any `deny`-list
+`ip_acl_use` is repeatable within a server/location block; any `deny`-list
 match blocks the request, and if at least one `allow`-list is configured the
-client must match at least one of them. A location with no `banip_use` of
+client must match at least one of them. A location with no `ip_acl_use` of
 its own inherits its server's rules.
 
-`banip_use` only takes effect on locations whose response is produced at or
+`ip_acl_use` only takes effect on locations whose response is produced at or
 after the access phase (e.g. `root`, `proxy_pass`). A location that responds
 via a bare `return` directive is handled during the earlier rewrite phase and
-never reaches `banip_use` at all — same as it would bypass core `allow`/`deny`.
+never reaches `ip_acl_use` at all — same as it would bypass core `allow`/`deny`.
 
 Commands sent over the socket are line-based and address a list by name:
 
@@ -78,9 +78,9 @@ expired regardless.
 
 The C module follows the standard NGINX module pattern:
 
-- **`ngx_http_banip_shm_t`** — shared-memory state: an array of named lists, each with its own spinlock, count and red-black tree of IPs, shared across all worker processes.
-- **`ngx_http_banip_loc_conf_t`** — per-location config holding an `ngx_array_t` of `banip_use` rules (which list, allow/deny, and the deny status), inherited from the parent block when a location sets none of its own.
-- **`ngx_http_banip_handler`** — registered at `NGX_HTTP_ACCESS_PHASE`; compares `r->connection->addr_text` against each rule's list and returns that rule's status (429 by default, or whatever `deny <status>;` set) on a deny-list match, or `NGX_HTTP_FORBIDDEN` (403) if allow-lists are configured and none of them match.
+- **`ngx_http_ip_acl_shm_t`** — shared-memory state: an array of named lists, each with its own spinlock, count and red-black tree of IPs, shared across all worker processes.
+- **`ngx_http_ip_acl_loc_conf_t`** — per-location config holding an `ngx_array_t` of `ip_acl_use` rules (which list, allow/deny, and the deny status), inherited from the parent block when a location sets none of its own.
+- **`ngx_http_ip_acl_handler`** — registered at `NGX_HTTP_ACCESS_PHASE`; compares `r->connection->addr_text` against each rule's list and returns that rule's status (429 by default, or whatever `deny <status>;` set) on a deny-list match, or `NGX_HTTP_FORBIDDEN` (403) if allow-lists are configured and none of them match.
 
 Comparison is a plain byte-exact string match on the text representation, which
 handles both IPv4 (`"1.2.3.4"`) and IPv6 (`"::1"`, `"2001:db8::1"`) transparently.
@@ -99,42 +99,42 @@ cd nginx-1.25.3
 make modules
 
 # 3. The .so is at:
-ls objs/ngx_http_banip_module.so
+ls objs/ngx_http_ip_acl_module.so
 
 # 4. Copy to NGINX modules dir and load it.
-cp objs/ngx_http_banip_module.so /etc/nginx/modules/
+cp objs/ngx_http_ip_acl_module.so /etc/nginx/modules/
 # In nginx.conf (top level):
-#   load_module modules/ngx_http_banip_module.so;
+#   load_module modules/ngx_http_ip_acl_module.so;
 ```
 
 ### Building with Docker
 
 ```sh
-docker buildx build -t nginx-banip-c .
-docker buildx build --no-cache --progress=plain -t nginx-banip-c .
-docker run --rm -p 8000:8000 --name nginx-banip-c nginx-banip-c
+docker buildx build -t nginx-ip-acl-c .
+docker buildx build --no-cache --progress=plain -t nginx-ip-acl-c .
+docker run --rm -p 8000:8000 --name nginx-ip-acl-c nginx-ip-acl-c
 
 # build only
-docker buildx build --no-cache --progress=plain -t nginx-banip-c .
-docker create --name nginx-banip-c-extract nginx-banip-c
-docker cp nginx-banip-c-extract:/etc/nginx/modules/ngx_http_banip_module.so .
-docker rm nginx-banip-c-extract
+docker buildx build --no-cache --progress=plain -t nginx-ip-acl-c .
+docker create --name nginx-ip-acl-c-extract nginx-ip-acl-c
+docker cp nginx-ip-acl-c-extract:/etc/nginx/modules/ngx_http_ip_acl_module.so .
+docker rm nginx-ip-acl-c-extract
 ```
 
 ### Copy module to host
 ```sh
-docker cp nginx-banip-c:/etc/nginx/modules/ngx_http_banip_module.so .
+docker cp nginx-ip-acl-c:/etc/nginx/modules/ngx_http_ip_acl_module.so .
 ```
 
 ### Testing
 ```sh
-docker exec nginx-banip-c sh -c "echo '+blacklist,172.17.0.1\n' | nc -U /tmp/banip.sock"
-docker exec nginx-banip-c sh -c "echo 'list blacklist\n' | nc -U /tmp/banip.sock"
+docker exec nginx-ip-acl-c sh -c "echo '+blacklist,172.17.0.1\n' | nc -U /tmp/banip.sock"
+docker exec nginx-ip-acl-c sh -c "echo 'list blacklist\n' | nc -U /tmp/banip.sock"
 ```
 
 To copy just the built `.so` out to the host (no running container needed):
 
 ```sh
 docker build --target export --output type=local,dest=. .
-# -> ./ngx_http_banip_module.so
+# -> ./ngx_http_ip_acl_module.so
 ```

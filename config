@@ -1,5 +1,5 @@
 ngx_module_type=HTTP
-ngx_module_name=ngx_http_banip_module
-ngx_module_srcs="$ngx_addon_dir/ngx_http_banip_module.c"
+ngx_module_name=ngx_http_ip_acl_module
+ngx_module_srcs="$ngx_addon_dir/ngx_http_ip_acl_module.c"
 
 . auto/module

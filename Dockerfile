@@ -20,7 +20,7 @@ RUN NGX_VERSION=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+') \
     && mv nginx-${NGX_VERSION} /nginx-src
 
 COPY ./config /module/
-COPY ./ngx_http_banip_module.c /module/
+COPY ./ngx_http_ip_acl_module.c /module/
 
 # Strip Windows CR from all module files so the shell can source `config`.
 RUN find /module -type f | xargs dos2unix
@@ -38,15 +38,15 @@ RUN cd /nginx-src \
 # Lets the built .so be pulled out to the host without starting a container:
 #   docker build --target export --output type=local,dest=. .
 FROM scratch AS export
-COPY --from=builder /nginx-src/objs/ngx_http_banip_module.so /ngx_http_banip_module.so
+COPY --from=builder /nginx-src/objs/ngx_http_ip_acl_module.so /ngx_http_ip_acl_module.so
 
 # ── runtime stage ─────────────────────────────────────────────────────────────
 FROM nginx:1.26-bookworm
 
 RUN apt-get update && apt-get install netcat-openbsd
 
-COPY --from=builder /nginx-src/objs/ngx_http_banip_module.so \
-                    /etc/nginx/modules/ngx_http_banip_module.so
+COPY --from=builder /nginx-src/objs/ngx_http_ip_acl_module.so \
+                    /etc/nginx/modules/ngx_http_ip_acl_module.so
 
 COPY nginx.conf /etc/nginx/nginx.conf
 

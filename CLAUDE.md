@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An NGINX dynamic module (single C file, `ngx_http_banip_module.c`) that checks
+An NGINX dynamic module (single C file, `ngx_http_ip_acl_module.c`) that checks
 requests against one or more named IP lists, usable per server/location as a
 blacklist (`deny`) or whitelist (`allow`). List membership is managed at
 runtime over a Unix socket and shared across all worker processes via an
@@ -25,25 +25,25 @@ tar xf nginx-1.25.3.tar.gz
 cd nginx-1.25.3
 
 # Configure with --with-compat and point at the repo root (config + .c live there).
-./configure --with-compat --add-dynamic-module=/path/to/nginx-banip
+./configure --with-compat --add-dynamic-module=/path/to/nginx-ip-acl
 make modules
 
 # Output:
-ls objs/ngx_http_banip_module.so
+ls objs/ngx_http_ip_acl_module.so
 
 # Install and load it (top level of nginx.conf):
-cp objs/ngx_http_banip_module.so /etc/nginx/modules/
-#   load_module modules/ngx_http_banip_module.so;
+cp objs/ngx_http_ip_acl_module.so /etc/nginx/modules/
+#   load_module modules/ngx_http_ip_acl_module.so;
 ```
 
 ### Docker build
 
 ```sh
-docker buildx build --no-cache --progress=plain -t nginx-banip-c .
-docker run --rm -p 8000:8000 --name nginx-banip-c nginx-banip-c
+docker buildx build --no-cache --progress=plain -t nginx-ip_acl-c .
+docker run --rm -p 8000:8000 --name nginx-ip_acl-c nginx-ip_acl-c
 
-docker exec nginx-banip-c sh -c "printf '+blacklist,172.17.0.1\n' | nc -U /tmp/banip.sock"
-docker exec nginx-banip-c sh -c "printf 'list blacklist\n' | nc -U /tmp/banip.sock"
+docker exec nginx-ip_acl-c sh -c "printf '+blacklist,172.17.0.1\n' | nc -U /tmp/ip_acl.sock"
+docker exec nginx-ip_acl-c sh -c "printf 'list blacklist\n' | nc -U /tmp/ip_acl.sock"
 
 curl -v --interface 192.168.1.100 http://127.0.0.1:8000/   # blacklisted IP -> 429
 curl -v http://127.0.0.1:8000/                              # non-listed IP -> 200/404
@@ -55,7 +55,7 @@ output:
 
 ```sh
 docker build --target export --output type=local,dest=. .
-# -> ./ngx_http_banip_module.so
+# -> ./ngx_http_ip_acl_module.so
 ```
 
 The Dockerfile runs `dos2unix` on the copied module files before
@@ -64,50 +64,50 @@ LF to source the `config` file.
 
 ## Architecture
 
-Everything lives in `ngx_http_banip_module.c`. Key pieces, in the order
+Everything lives in `ngx_http_ip_acl_module.c`. Key pieces, in the order
 you'll need them to trace a request or a socket command:
 
 - **Directives** (all `NGX_HTTP_MAIN_CONF`):
-  - `banip_socket <path>;` — creates an nginx-managed Unix domain socket
+  - `ip_acl_socket <path>;` — creates an nginx-managed Unix domain socket
     listener (`ngx_create_listening`) for runtime control.
-  - `banip_list <name> [<persist_file>];` — declares one named list; repeat
+  - `ip_acl_list <name> [<persist_file>];` — declares one named list; repeat
     for as many lists as needed (up to `BANIP_MAX_LISTS`, 32). The shared-
-    memory zone (`banip_shm`) is created in `ngx_http_banip_postconfiguration`,
-    once every `banip_list` directive has been parsed, sized
+    memory zone (`ip_acl_shm`) is created in `ngx_http_ip_acl_postconfiguration`,
+    once every `ip_acl_list` directive has been parsed, sized
     `BANIP_SHM_SIZE_BASE + nlists * BANIP_SHM_SIZE_PER_LIST`.
-  - `banip_use <name> deny [<status>] | allow;` — server/location directive
+  - `ip_acl_use <name> deny [<status>] | allow;` — server/location directive
     (repeatable) that wires a declared list into that block's access check
     as a blacklist (`deny`, 429 by default) or whitelist (`allow`, 403).
     `deny <status>;` (e.g. `deny 444;`) overrides the status returned for
     that rule's match instead of the 429 default — `<status>` is validated
-    at config time (numeric, ≤ 999) by `ngx_http_banip_use`; `allow` never
+    at config time (numeric, ≤ 999) by `ngx_http_ip_acl_use`; `allow` never
     takes a status argument. Stored per-location (`NGX_HTTP_LOC_CONF`) and
     inherited down from `http`/`server` when a location sets none of its
     own, same pattern as `ngx_http_access_module`'s `allow`/`deny`.
 
-- **Shared state** (`ngx_http_banip_shm_t`): a fixed array of per-list
-  `ngx_http_banip_list_shm_t` (own atomic spinlock, count, red-black tree and
+- **Shared state** (`ngx_http_ip_acl_shm_t`): a fixed array of per-list
+  `ngx_http_ip_acl_list_shm_t` (own atomic spinlock, count, red-black tree and
   name), all allocated from the zone's nginx slab pool
   (`ngx_slab_alloc`/`ngx_slab_free`) so every worker process sees the same
   trees. Each list's reads/writes go through its own
-  `ngx_http_banip_lock`/`ngx_unlock`, so independent lists never contend.
+  `ngx_http_ip_acl_lock`/`ngx_unlock`, so independent lists never contend.
 
-- **Entry nodes** (`ngx_http_banip_node_t`): rbtree node + IP text + length +
+- **Entry nodes** (`ngx_http_ip_acl_node_t`): rbtree node + IP text + length +
   `expires` (a `time_t`), one per list's tree. The rbtree key is
-  `ngx_crc32_long` of the IP string; `ngx_http_banip_lookup` walks by key and
+  `ngx_crc32_long` of the IP string; `ngx_http_ip_acl_lookup` walks by key and
   breaks hash collisions by scanning the matched key's left subtree for an
   exact string match.
 
 - **Expiry**: entries auto-expire 1 hour after being added (`BANIP_TTL_SEC`).
   Re-sending `+<list>,<ip>` for an IP already in the list refreshes its
   expiry rather than erroring. There's no background sweep —
-  `ngx_http_banip_lookup` evicts an expired node the instant it's matched
-  (via `ngx_http_banip_evict`), and `list <name>` evicts expired nodes as it
+  `ngx_http_ip_acl_lookup` evicts an expired node the instant it's matched
+  (via `ngx_http_ip_acl_evict`), and `list <name>` evicts expired nodes as it
   walks the tree instead of returning them.
 
-- **Access control**: `ngx_http_banip_handler`, registered in
-  `ngx_http_banip_postconfiguration` at `NGX_HTTP_ACCESS_PHASE`, reads the
-  matched location's `banip_use` rules and compares `r->connection->addr_text`
+- **Access control**: `ngx_http_ip_acl_handler`, registered in
+  `ngx_http_ip_acl_postconfiguration` at `NGX_HTTP_ACCESS_PHASE`, reads the
+  matched location's `ip_acl_use` rules and compares `r->connection->addr_text`
   (plain byte-exact string match, so it handles IPv4 and IPv6 uniformly)
   against each rule's list. Any `deny`-list match returns that rule's
   `deny_status` (429 unless overridden via `deny <status>;`) immediately;
@@ -115,11 +115,11 @@ you'll need them to trace a request or a socket command:
   match at least one of them or the request gets `NGX_HTTP_FORBIDDEN` (403).
   Note that `ACCESS_PHASE` runs after `REWRITE_PHASE`, so a location whose
   response comes from a bare `return` directive never reaches this handler
-  at all (same as core `allow`/`deny`) — `banip_use` only has an effect on
+  at all (same as core `allow`/`deny`) — `ip_acl_use` only has an effect on
   locations whose content is produced by phases at or after `ACCESS_PHASE`
   (e.g. `root`, `proxy_pass`).
 
-- **Socket protocol** (`ngx_http_banip_handle_command`): line-based, a
+- **Socket protocol** (`ngx_http_ip_acl_handle_command`): line-based, a
   connection may carry a burst of several commands each answered in turn,
   wired into nginx's own event loop via `client->read->handler` /
   `client->write->handler` (not a separate thread):
@@ -127,7 +127,7 @@ you'll need them to trace a request or a socket command:
   - `-<list>,<ip>` — remove
   - `list <list>` — dump that list's current entries, one IP per line
 
-  `<list>` must be a name declared with `banip_list`; unknown list names get
+  `<list>` must be a name declared with `ip_acl_list`; unknown list names get
   `ERR unknown list`.
 
 ## Docker image structure
@@ -145,7 +145,7 @@ Three-stage `Dockerfile`:
    `/etc/nginx/modules/` and `nginx.conf` into place; this is the stage built
    by a plain `docker build -t ... .`.
 
-`nginx.conf` loads the module, wires `banip_socket /tmp/banip.sock;` at the
+`nginx.conf` loads the module, wires `ip_acl_socket /tmp/ip_acl.sock;` at the
 `http {}` level, declares a `blacklist` and a `whitelist` list, and applies
 them (`deny`/`allow`) to a `server {}` listening on port 8000.
 
