@@ -20,7 +20,7 @@ RUN NGX_VERSION=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+') \
     && mv nginx-${NGX_VERSION} /nginx-src
 
 COPY ./config /module/
-COPY ./ngx_http_ip_acl_module.c /module/
+COPY ./ngx_http_ip_acl_module.c ./ngx_http_ip_acl_store.c ./ngx_http_ip_acl_store.h /module/
 
 # Strip Windows CR from all module files so the shell can source `config`.
 RUN find /module -type f | xargs dos2unix
@@ -30,6 +30,7 @@ RUN find /module -type f | xargs dos2unix
 RUN cd /nginx-src \
     && ./configure \
         --with-compat \
+        --with-cc-opt="-g0" \
         --add-dynamic-module=/module \
     && make modules \
     && ls -la objs/*.so
@@ -39,6 +40,16 @@ RUN cd /nginx-src \
 #   docker build --target export --output type=local,dest=. .
 FROM scratch AS export
 COPY --from=builder /nginx-src/objs/ngx_http_ip_acl_module.so /ngx_http_ip_acl_module.so
+
+# ── test stage ───────────────────────────────────────────────────────────────
+# Unit tests for the list tree (ngx_http_ip_acl_store.c), compiled against the
+# nginx headers/objects configured in the builder stage; the build fails if a
+# test does:
+#   docker build --target test .
+FROM builder AS test
+COPY ./tests /tests
+RUN find /tests -type f | xargs dos2unix
+RUN cd /nginx-src     && gcc -g -O1 -DIP_ACL_STORE_TEST -Wall -Wextra -Wno-unused-parameter         -I src/core -I src/event -I src/event/modules -I src/os/unix         -I objs -I /module         -o /tests/test_store         /tests/test_store.c /module/ngx_http_ip_acl_store.c         src/core/ngx_rbtree.c src/core/ngx_crc32.c     && /tests/test_store
 
 # ── runtime stage ─────────────────────────────────────────────────────────────
 FROM nginx:1.26-bookworm

@@ -4,7 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An NGINX dynamic module (single C file, `ngx_http_ip_acl_module.c`) that checks
+An NGINX dynamic module (`ngx_http_ip_acl_module.c`, plus the tree unit
+`ngx_http_ip_acl_store.{c,h}`) that checks
 requests against one or more named IP lists, usable per server/location as a
 blacklist (`deny`) or whitelist (`allow`). List membership is managed at
 runtime over a Unix socket and shared across all worker processes via an
@@ -12,8 +13,9 @@ nginx shared-memory zone.
 
 ## Build & run
 
-No test suite or linter is set up; verification is a manual build + smoke
-test over the socket (see "Building with Docker" below).
+No linter is set up. The list tree has unit tests (`make test`, i.e.
+`docker build --target test .`); everything else is verified by a manual build +
+smoke test over the socket (see "Building with Docker" below).
 
 ### Native build
 
@@ -91,6 +93,15 @@ you'll need them to trace a request or a socket command:
   (`ngx_slab_alloc`/`ngx_slab_free`) so every worker process sees the same
   trees. Each list's reads/writes go through its own
   `ngx_http_ip_acl_lock`/`ngx_unlock`, so independent lists never contend.
+
+- **Store unit** (`ngx_http_ip_acl_store.{c,h}`): the node/list types and all
+  rbtree logic (`hash_ip`, `list_init`, `lookup`, `insert`, `evict`). It has no
+  globals: node memory goes through `IP_ACL_NODE_ALLOC/FREE(pool, ...)` (slab
+  pool in the module; `tests/test_store.c` builds with `-DIP_ACL_STORE_TEST`
+  and supplies malloc-based hooks) and `now` is a parameter.
+  Locking stays with the caller. `tests/test_store.c` brute-forces real CRC32
+  collisions between IP strings and checks lookup/evict across them under
+  shuffled insert/delete orders (rotation-relocated siblings).
 
 - **Entry nodes** (`ngx_http_ip_acl_node_t`): rbtree node + IP text + length +
   `expires` (a `time_t`), one per list's tree. The rbtree key is

@@ -1,4 +1,4 @@
-# nginx-banip
+# nginx-ip-acl
 
 NGINX dynamic module that checks requests against one or more named IP lists,
 usable per server/location as a blacklist (**HTTP 429**) or a whitelist

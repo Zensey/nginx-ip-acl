@@ -58,10 +58,10 @@
 #include <unistd.h>
 #include <stdio.h>
 
+#include "ngx_http_ip_acl_store.h"
+
 /* ── tunables ────────────────────────────────────────────────────────────── */
 
-#define IP_ACL_ENTRY_LEN     46     /* max IP string length (IPv6 + NUL)      */
-#define IP_ACL_LIST_NAME_LEN 32     /* max list name length (+ NUL)           */
 #define IP_ACL_MAX_LISTS     32     /* max number of ip_acl_list declarations */
 #define IP_ACL_SHM_NAME      "ip_acl_shm"
 
@@ -97,14 +97,6 @@
     ngx_http_ip_acl_set_response((client), (const u_char *) (text), \
                                  sizeof(text) - 1)
 
-/* Dynamic shared-memory node stored in a list's red-black tree. */
-typedef struct {
-    ngx_rbtree_node_t  node;
-    u_char             ip[IP_ACL_ENTRY_LEN];
-    ngx_uint_t         len;
-    time_t             expires;
-} ngx_http_ip_acl_node_t;
-
 typedef struct {
     char        buffer[IP_ACL_ENTRY_LEN + IP_ACL_LIST_NAME_LEN + IP_ACL_CMD_OVERHEAD];
     ngx_uint_t  length;
@@ -112,18 +104,6 @@ typedef struct {
     size_t      response_len;
     size_t      response_sent;
 } ngx_http_ip_acl_client_t;
-
-/* One named list's shared state: its own spinlock, count and tree, so
- * independent lists never contend with each other.
- */
-typedef struct {
-    ngx_atomic_t         lock;
-    ngx_uint_t           count;
-    ngx_rbtree_t         tree;
-    ngx_rbtree_node_t    sentinel;
-    u_char               name[IP_ACL_LIST_NAME_LEN];
-    ngx_uint_t           name_len;
-} ngx_http_ip_acl_list_shm_t;
 
 /* Top-level shared state, allocated from the NGINX slab pool. The slab pool
  * itself is stored at the start of the shared-memory zone and is managed by
@@ -138,73 +118,6 @@ typedef struct {
 static ngx_http_ip_acl_shm_t  *ngx_http_ip_acl_shm;   /* pointer to shared state */
 static ngx_slab_pool_t        *ngx_http_ip_acl_slab_pool;
 static ngx_event_t            ngx_http_ip_acl_persist_event;
-
-static ngx_rbtree_key_t
-ngx_http_ip_acl_hash_ip(const u_char *ip, size_t len)
-{
-    return ngx_crc32_long((u_char *) ip, len);
-}
-
-/* Removes an expired (or otherwise doomed) node from a list's tree and
- * returns its memory to the slab pool. Caller must hold list->lock.
- */
-static void
-ngx_http_ip_acl_evict(ngx_http_ip_acl_list_shm_t *list, ngx_http_ip_acl_node_t *ban)
-{
-    ngx_rbtree_delete(&list->tree, &ban->node);
-    ngx_slab_free(ngx_http_ip_acl_slab_pool, ban);
-    list->count--;
-}
-
-static ngx_http_ip_acl_node_t *
-ngx_http_ip_acl_lookup(ngx_http_ip_acl_list_shm_t *list, const u_char *ip, size_t len)
-{
-    ngx_rbtree_key_t       key;
-    ngx_rbtree_node_t     *node, *lower;
-    ngx_http_ip_acl_node_t *ban;
-    time_t                  now;
-
-    key = ngx_http_ip_acl_hash_ip(ip, len);
-    now = ngx_time();
-
-    /* On a hash collision (two IPs sharing a CRC32 key), the node inserted
-     * second starts out in the first node's right subtree — but red-black
-     * rebalancing rotations can later relocate it into that node's LEFT
-     * subtree while keeping the tree valid, so "keep walking right on a
-     * key match" can walk straight past a real match. What rotations do
-     * preserve is in-order position, so every node sharing a key is always
-     * contiguous in the tree's in-order sequence. Find the leftmost node
-     * with key >= ours (a standard lower-bound descent, ignoring IP
-     * entirely), then walk forward via in-order successor while the key
-     * still matches, checking each node's IP in turn.
-     */
-    node = list->tree.root;
-    lower = NULL;
-    while (node != &list->sentinel) {
-        if (key <= node->key) {
-            lower = node;
-            node = node->left;
-        } else {
-            node = node->right;
-        }
-    }
-
-    for (node = lower;
-         node != NULL && node != &list->sentinel && node->key == key;
-         node = ngx_rbtree_next(&list->tree, node))
-    {
-        ban = ngx_rbtree_data(node, ngx_http_ip_acl_node_t, node);
-        if (ban->len == len && ngx_memcmp(ban->ip, ip, len) == 0) {
-            if (ban->expires <= now) {
-                ngx_http_ip_acl_evict(list, ban);
-                return NULL;
-            }
-            return ban;
-        }
-    }
-
-    return NULL;
-}
 
 /* Finds a declared list by name in shared memory (used by the socket
  * protocol, which addresses lists by name rather than by index).
@@ -616,8 +529,7 @@ ngx_http_ip_acl_init_zone(ngx_shm_zone_t *shm_zone, void *data)
         shm->nlists = mcf->nlists;
 
         for (i = 0; i < mcf->nlists; i++) {
-            ngx_rbtree_init(&shm->lists[i].tree, &shm->lists[i].sentinel,
-                            ngx_rbtree_insert_value);
+            ngx_http_ip_acl_list_init(&shm->lists[i]);
             ngx_memcpy(shm->lists[i].name, mcf->list_names[i].data,
                       mcf->list_names[i].len);
             shm->lists[i].name_len = mcf->list_names[i].len;
@@ -680,7 +592,8 @@ ngx_http_ip_acl_load_list(ngx_http_ip_acl_list_shm_t *list,
             continue;   /* stale entry from before a restart — drop it */
         }
 
-        node = ngx_slab_alloc(shpool, sizeof(ngx_http_ip_acl_node_t));
+        node = ngx_http_ip_acl_insert(list, shpool, (u_char *) line, len,
+                                      expires);
         if (node == NULL) {
             ngx_log_error(NGX_LOG_ERR, log, 0,
                           "ip_acl: shared memory exhausted while loading "
@@ -689,17 +602,6 @@ ngx_http_ip_acl_load_list(ngx_http_ip_acl_list_shm_t *list,
             break;
         }
 
-        ngx_memzero(node, sizeof(*node));
-        ngx_memcpy(node->ip, line, len);
-        node->len = (ngx_uint_t) len;
-        node->expires = expires;
-        node->node.left = &list->sentinel;
-        node->node.right = &list->sentinel;
-        node->node.parent = &list->sentinel;
-        ngx_rbt_red(&node->node);
-        node->node.key = ngx_http_ip_acl_hash_ip(node->ip, node->len);
-        ngx_rbtree_insert(&list->tree, &node->node);
-        list->count++;
         loaded++;
     }
 
@@ -1208,32 +1110,22 @@ ngx_http_ip_acl_handle_command(ngx_connection_t *client, char *buf, size_t n)
         if (buf[0] == '+') {
             ngx_http_ip_acl_lock(list);
 
-            found = ngx_http_ip_acl_lookup(list, (u_char *) ip, ip_len);
+            found = ngx_http_ip_acl_lookup(list, ngx_http_ip_acl_slab_pool,
+                                           (u_char *) ip, ip_len, ngx_time());
 
             if (found != NULL) {
                 /* already in the list: re-adding refreshes the expiry */
                 found->expires = ngx_time() + IP_ACL_TTL_SEC;
 
             } else {
-                node = ngx_slab_alloc(ngx_http_ip_acl_slab_pool,
-                                      sizeof(ngx_http_ip_acl_node_t));
+                node = ngx_http_ip_acl_insert(list, ngx_http_ip_acl_slab_pool,
+                                              (u_char *) ip, ip_len,
+                                              ngx_time() + IP_ACL_TTL_SEC);
                 if (node == NULL) {
                     ngx_unlock(&list->lock);
                     (void) ngx_http_ip_acl_reply(client, "ERR no memory\n");
                     return;
                 }
-
-                ngx_memzero(node, sizeof(*node));
-                ngx_memcpy(node->ip, ip, ip_len);
-                node->len = (ngx_uint_t) ip_len;
-                node->expires = ngx_time() + IP_ACL_TTL_SEC;
-                node->node.left = &list->sentinel;
-                node->node.right = &list->sentinel;
-                node->node.parent = &list->sentinel;
-                ngx_rbt_red(&node->node);
-                node->node.key = ngx_http_ip_acl_hash_ip(node->ip, node->len);
-                ngx_rbtree_insert(&list->tree, &node->node);
-                list->count++;
             }
 
             ngx_unlock(&list->lock);
@@ -1242,10 +1134,11 @@ ngx_http_ip_acl_handle_command(ngx_connection_t *client, char *buf, size_t n)
         } else {
             ngx_http_ip_acl_lock(list);
 
-            found = ngx_http_ip_acl_lookup(list, (u_char *) ip, ip_len);
+            found = ngx_http_ip_acl_lookup(list, ngx_http_ip_acl_slab_pool,
+                                           (u_char *) ip, ip_len, ngx_time());
 
             if (found != NULL) {
-                ngx_http_ip_acl_evict(list, found);
+                ngx_http_ip_acl_evict(list, ngx_http_ip_acl_slab_pool, found);
             }
 
             ngx_unlock(&list->lock);
@@ -1292,7 +1185,8 @@ ngx_http_ip_acl_handle_command(ngx_connection_t *client, char *buf, size_t n)
                 next = ngx_rbtree_next(&list->tree, tree_node);
 
                 if (found->expires <= now) {
-                    ngx_http_ip_acl_evict(list, found);
+                    ngx_http_ip_acl_evict(list, ngx_http_ip_acl_slab_pool,
+                                          found);
                 } else {
                     ngx_memcpy(list_buf + list_len, found->ip, found->len);
                     list_len += found->len;
@@ -1376,8 +1270,9 @@ ngx_http_ip_acl_handler(ngx_http_request_t *r)
 
         ngx_http_ip_acl_lock(list);
         found = (list->count != 0)
-                    ? ngx_http_ip_acl_lookup(list, client_addr.data,
-                                            client_addr.len)
+                    ? ngx_http_ip_acl_lookup(list, ngx_http_ip_acl_slab_pool,
+                                             client_addr.data, client_addr.len,
+                                             ngx_time())
                     : NULL;
         ngx_unlock(&list->lock);
 

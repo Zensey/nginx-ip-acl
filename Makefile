@@ -3,15 +3,19 @@ CONTAINER  := nginx-ipacl-c
 PORT       := 8000
 SOCK       := /tmp/ip_acl.sock
 
-.PHONY: build build-nocache run stop logs shell smoke export clean rebuild
+.PHONY: test build build-nocache run stop logs shell smoke export clean rebuild
+
+## Run the unit tests (list tree + CRC32 collision cases) in the builder image.
+test:
+	docker buildx build --progress=plain --target test --no-cache-filter test .
 
 ## Build the Docker image (cached).
 build:
 	docker buildx build --progress=plain -t $(IMAGE) .
 
 build-so:
-	docker buildx build --no-cache --progress=plain -t nginx-ip_acl-c .
-	docker create --name nginx-ip_acl-c-extract nginx-ip_acl-c
+	docker buildx build --no-cache --progress=plain -t nginx-ipacl-c .
+	docker create --name nginx-ipacl-c-extract nginx-ipacl-c
 	docker cp nginx-ipacl-c-extract:/etc/nginx/modules/ngx_http_ip_acl_module.so .
 	docker rm nginx-ipacl-c-extract
 
