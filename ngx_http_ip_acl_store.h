@@ -66,6 +66,10 @@ ngx_http_ip_acl_node_t *ngx_http_ip_acl_lookup(
     ngx_http_ip_acl_list_shm_t *list, void *pool,
     const u_char *ip, size_t len, time_t now);
 
+/* Evicts every expired entry in the list. */
+void ngx_http_ip_acl_expire(ngx_http_ip_acl_list_shm_t *list, void *pool,
+    time_t now);
+
 /* Adds a new node (does not check for an existing one — look up first).
  * Returns NULL if the allocator is out of memory.
  */

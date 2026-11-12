@@ -69,7 +69,16 @@ Dynamic entries auto-expire **1 hour** after they're added. Re-sending
 full hour. There's no background sweep — expired entries are evicted lazily,
 the moment they're next checked (an incoming request, a `list <name>`, or
 another `+`/`-` on that IP), but they stop blocking requests immediately once
-expired regardless.
+expired regardless. If a `+` finds the shared memory full, expired entries are
+swept out of every list and the add is retried before `ERR no memory` is
+returned.
+
+Each command must end with a newline. A line cut short is not run until the
+rest of it (or EOF) arrives; a connection that stays idle or mid-line for 5
+seconds is dropped.
+
+The control socket is created with mode `0600`, owned by the user nginx was
+started as (normally root) — only that user can manage the lists.
 
 
 ---

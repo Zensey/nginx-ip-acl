@@ -74,7 +74,7 @@ you'll need them to trace a request or a socket command:
     listener (`ngx_create_listening`) for runtime control.
   - `ip_acl_list <name> [<persist_file>];` — declares one named list; repeat
     for as many lists as needed (up to `BANIP_MAX_LISTS`, 32). The shared-
-    memory zone (`ip_acl_shm`) is created in `ngx_http_ip_acl_postconfiguration`,
+    memory zone (`ip_acl_shm_<crc>`, see "Reload" below) is created in `ngx_http_ip_acl_postconfiguration`,
     once every `ip_acl_list` directive has been parsed, sized
     `BANIP_SHM_SIZE_BASE + nlists * BANIP_SHM_SIZE_PER_LIST`.
   - `ip_acl_use <name> deny [<status>] | allow;` — server/location directive
@@ -114,7 +114,9 @@ you'll need them to trace a request or a socket command:
   expiry rather than erroring. There's no background sweep —
   `ngx_http_ip_acl_lookup` evicts an expired node the instant it's matched
   (via `ngx_http_ip_acl_evict`), and `list <name>` evicts expired nodes as it
-  walks the tree instead of returning them.
+  walks the tree instead of returning them. When a `+` can't allocate a node,
+  it sweeps expired entries out of every list (`ngx_http_ip_acl_expire`) and
+  retries once before answering `ERR no memory`.
 
 - **Access control**: `ngx_http_ip_acl_handler`, registered in
   `ngx_http_ip_acl_postconfiguration` at `NGX_HTTP_ACCESS_PHASE`, reads the
@@ -139,7 +141,21 @@ you'll need them to trace a request or a socket command:
   - `list <list>` — dump that list's current entries, one IP per line
 
   `<list>` must be a name declared with `ip_acl_list`; unknown list names get
-  `ERR unknown list`.
+  `ERR unknown list`. A trailing fragment without `\n` only runs at EOF (or
+  when it fills the buffer) — on `NGX_AGAIN` the handler waits for the rest,
+  up to `IP_ACL_CLIENT_TIMEOUT_MS`, so a burst split across writes can't act
+  on a truncated IP. Once a read ends on a line boundary the replies are sent
+  and the connection is closed.
+
+- **Socket permissions**: nginx creates Unix listeners 0666;
+  `ngx_http_ip_acl_init_module` (runs in the master after the listening
+  sockets are opened) chmods the control socket to 0600.
+
+- **Reload**: the zone name is `ip_acl_shm_<crc32 of the list names in
+  order>`, so renaming/reordering lists gets a fresh zone (reloaded from the
+  persist files) rather than reusing one whose list indexes no longer match
+  the rules. The periodic save runs in the worker with `ngx_worker == 0`
+  (not `ngx_process_slot`, which isn't 0 for any new worker after a reload).
 
 ## Docker image structure
 

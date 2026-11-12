@@ -75,6 +75,30 @@ ngx_http_ip_acl_lookup(ngx_http_ip_acl_list_shm_t *list,
     return NULL;
 }
 
+void
+ngx_http_ip_acl_expire(ngx_http_ip_acl_list_shm_t *list, void *pool,
+    time_t now)
+{
+    ngx_rbtree_node_t       *node, *next;
+    ngx_http_ip_acl_node_t  *ban;
+
+    if (list->tree.root == &list->sentinel) {
+        return;
+    }
+
+    for (node = ngx_rbtree_min(list->tree.root, &list->sentinel);
+         node != NULL;
+         node = next)
+    {
+        next = ngx_rbtree_next(&list->tree, node);
+        ban = ngx_rbtree_data(node, ngx_http_ip_acl_node_t, node);
+
+        if (ban->expires <= now) {
+            ngx_http_ip_acl_evict(list, pool, ban);
+        }
+    }
+}
+
 ngx_http_ip_acl_node_t *
 ngx_http_ip_acl_insert(ngx_http_ip_acl_list_shm_t *list,
     void *pool, const u_char *ip, size_t len,

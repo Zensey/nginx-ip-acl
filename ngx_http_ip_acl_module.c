@@ -78,6 +78,11 @@
 #define IP_ACL_PERSIST_PATH_MAX     460     /* leaves room for a stack ".tmp" buffer */
 #define IP_ACL_TIME_MAX_LEN         20      /* digits in a 64-bit time_t, generously */
 
+/* How long a control connection may sit idle, or with half a line sent,
+ * before it's dropped.
+ */
+#define IP_ACL_CLIENT_TIMEOUT_MS    5000
+
 /* client->buffer sizing: '+'/'-' + list name + ',' + ip + "\r\n" + NUL */
 #define IP_ACL_CMD_OVERHEAD  6
 
@@ -190,8 +195,9 @@ static ngx_int_t  ngx_http_ip_acl_init_zone(ngx_shm_zone_t *shm_zone,
                       void *data);
 static void       ngx_http_ip_acl_load_list(ngx_http_ip_acl_list_shm_t *list,
                       ngx_slab_pool_t *shpool, ngx_str_t *path, ngx_log_t *log);
+static ngx_int_t  ngx_http_ip_acl_init_module(ngx_cycle_t *cycle);
 static ngx_int_t  ngx_http_ip_acl_init_process(ngx_cycle_t *cycle);
-static void       ngx_http_ip_acl_exit_process(ngx_cycle_t *cycle);
+static void      ngx_http_ip_acl_exit_process(ngx_cycle_t *cycle);
 static void       ngx_http_ip_acl_persist_handler(ngx_event_t *ev);
 static void       ngx_http_ip_acl_persist_save(ngx_log_t *log);
 static void       ngx_http_ip_acl_persist_save_list(ngx_http_ip_acl_list_shm_t *list,
@@ -255,7 +261,7 @@ ngx_module_t  ngx_http_ip_acl_module = {
     ngx_http_ip_acl_commands,
     NGX_HTTP_MODULE,
     NULL,                                /* init master        */
-    NULL,                                /* init module        */
+    ngx_http_ip_acl_init_module,          /* init module        */
     ngx_http_ip_acl_init_process,         /* init process       */
     NULL,                                /* init thread        */
     NULL,                                /* exit thread        */
@@ -625,8 +631,11 @@ ngx_http_ip_acl_postconfiguration(ngx_conf_t *cf)
     ngx_http_ip_acl_main_conf_t  *mcf;
     ngx_shm_zone_t              *shm_zone;
     size_t                        shm_size;
+    ngx_str_t                     shm_name;
+    uint32_t                      names_crc;
+    ngx_uint_t                    i;
 
-    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    cmcf =ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
 
     h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
     if (h == NULL) {
@@ -663,9 +672,29 @@ ngx_http_ip_acl_postconfiguration(ngx_conf_t *cf)
     shm_size = IP_ACL_SHM_SIZE_BASE
              + (size_t) mcf->nlists * IP_ACL_SHM_SIZE_PER_LIST;
 
-    shm_zone = ngx_shared_memory_add(cf,
-                   &(ngx_str_t) ngx_string(IP_ACL_SHM_NAME),
-                   shm_size,
+    /* On reload nginx hands a zone with the same name and size back to
+     * init_zone as-is, lists and all — and rules address lists by index. So
+     * the zone name carries a checksum of the declared names, in order: a
+     * renamed or reordered list gets a fresh zone (reloaded from the persist
+     * files) instead of rules silently pointing at another list's old tree.
+     */
+    ngx_crc32_init(names_crc);
+    for (i = 0; i < mcf->nlists; i++) {
+        /* + 1: the token's terminating NUL, as a separator */
+        ngx_crc32_update(&names_crc, mcf->list_names[i].data,
+                         mcf->list_names[i].len + 1);
+    }
+    ngx_crc32_final(names_crc);
+
+    shm_name.data = ngx_pnalloc(cf->pool, sizeof(IP_ACL_SHM_NAME "_") + 8);
+    if (shm_name.data == NULL) {
+        return NGX_ERROR;
+    }
+    shm_name.len = ngx_sprintf(shm_name.data, IP_ACL_SHM_NAME "_%08xD",
+                               names_crc)
+                   - shm_name.data;
+
+    shm_zone = ngx_shared_memory_add(cf, &shm_name, shm_size,
                    &ngx_http_ip_acl_module);
     if (shm_zone == NULL) {
         return NGX_ERROR;
@@ -681,6 +710,32 @@ ngx_http_ip_acl_postconfiguration(ngx_conf_t *cf)
 /* ════════════════════════════════════════════════════════════════════════════
  * Process lifecycle
  * ════════════════════════════════════════════════════════════════════════════ */
+
+/* nginx creates every Unix-socket listener world-writable (0666), which
+ * would let any local user edit the lists — add itself to a whitelist, say.
+ * Runs in the master right after the listening sockets are opened; narrow
+ * the control socket down to the user nginx was started as.
+ */
+static ngx_int_t
+ngx_http_ip_acl_init_module(ngx_cycle_t *cycle)
+{
+    ngx_http_ip_acl_main_conf_t  *mcf;
+
+    mcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_ip_acl_module);
+    if (mcf == NULL || mcf->socket_path.len == 0 || ngx_test_config) {
+        return NGX_OK;   /* "nginx -t" doesn't leave the socket file around */
+    }
+
+    /* A failed init_module makes nginx exit — master included, on a reload —
+     * so a failure here is only logged.
+     */
+    if (chmod((char *) mcf->socket_path.data, S_IRUSR | S_IWUSR) == -1) {
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
+                      "ip_acl: chmod() \"%V\" failed", &mcf->socket_path);
+    }
+
+    return NGX_OK;
+}
 
 static ngx_int_t
 ngx_http_ip_acl_init_process(ngx_cycle_t *cycle)
@@ -708,9 +763,11 @@ ngx_http_ip_acl_init_process(ngx_cycle_t *cycle)
     }
 
     /* Only one worker runs the periodic save, or every worker would write
-     * the same files at once.
+     * the same files at once. ngx_worker (the worker's number) rather than
+     * ngx_process_slot: after a reload the new workers are spawned while the
+     * old ones still hold the low slots, so none of them would get slot 0.
      */
-    if (has_persist && ngx_process_slot == 0) {
+    if (has_persist && ngx_worker == 0) {
         ngx_memzero(&ngx_http_ip_acl_persist_event, sizeof(ngx_event_t));
         ngx_http_ip_acl_persist_event.handler = ngx_http_ip_acl_persist_handler;
         ngx_http_ip_acl_persist_event.log = cycle->log;
@@ -728,7 +785,7 @@ ngx_http_ip_acl_exit_process(ngx_cycle_t *cycle)
     ngx_http_ip_acl_main_conf_t  *mcf;
     ngx_uint_t                    i, has_persist;
 
-    if (ngx_process_slot != 0) {
+    if (ngx_worker != 0) {
         return;
     }
 
@@ -913,7 +970,10 @@ ngx_http_ip_acl_init_connection(ngx_connection_t *client)
     client->write->handler = ngx_http_ip_acl_write_handler;
     if (ngx_add_event(client->read, NGX_READ_EVENT, 0) != NGX_OK) {
         ngx_http_ip_acl_close_client(client);
+        return;
     }
+
+    ngx_add_timer(client->read, IP_ACL_CLIENT_TIMEOUT_MS);
 }
 
 /*
@@ -931,11 +991,18 @@ ngx_http_ip_acl_client_handler(ngx_event_t *ev)
     ssize_t                  n;
     char                    *line, *nl;
     size_t                   avail;
-    ngx_uint_t               got_data;
+    ngx_uint_t               got_data, eof;
 
     client = ev->data;
     context = client->data;
     got_data = 0;
+    eof = 0;
+
+    if (ev->timedout) {
+        /* The client went quiet mid-line (or never sent anything). */
+        ngx_http_ip_acl_close_client(client);
+        return;
+    }
 
     /* A burst of commands written to the socket in quick succession can
      * arrive coalesced across one or more recv()s. Drain everything
@@ -961,13 +1028,17 @@ ngx_http_ip_acl_client_handler(ngx_event_t *ev)
             break;
         }
 
-        if (n <= 0) {
-            /* n == 0 (peer closed) or NGX_ERROR: nothing more is coming,
-             * but (unlike plain NGX_AGAIN) there's no point waiting for
-             * another read event either — respond to whatever we have
-             * and close.
+        if (n == NGX_ERROR) {
+            /* The connection broke; a pending fragment may be cut short. */
+            ngx_http_ip_acl_close_client(client);
+            return;
+        }
+
+        if (n == 0) {
+            /* Peer closed its end: nothing more is coming, so respond to
+             * whatever we have and close.
              */
-            got_data = 1;
+            eof = 1;
             break;
         }
 
@@ -993,20 +1064,32 @@ ngx_http_ip_acl_client_handler(ngx_event_t *ev)
         }
     }
 
-    if (!got_data) {
-        /* Nothing new arrived and nothing was pending — a spurious wakeup;
-         * wait for the next real read event instead of responding (with
-         * an empty reply) and closing a connection the client isn't done
-         * with yet.
-         */
-        return;
+    if (!eof && avail != 0) {
+        /* Stopped on NGX_AGAIN. */
+
+        if (!got_data) {
+            /* Nothing new arrived — a spurious wakeup; wait for the next
+             * real read event instead of responding (with an empty reply)
+             * and closing a connection the client isn't done with yet.
+             */
+            return;
+        }
+
+        if (context->length > 0) {
+            /* The buffer ends mid-line: the rest of that command is still
+             * on its way (a burst written in several chunks). Running the
+             * fragment now could act on a truncated IP — "10.0.0.1" out of
+             * "10.0.0.123" — so wait for the newline or EOF, but not
+             * forever.
+             */
+            ngx_add_timer(client->read, IP_ACL_CLIENT_TIMEOUT_MS);
+            return;
+        }
     }
 
-    /* Whatever's left without a trailing newline still runs as a command,
-     * same as before this connection could carry more than one: this is a
-     * one-shot protocol where the client doesn't necessarily half-close
-     * before reading its reply, so we can't hold out for a terminator
-     * that may never come.
+    /* At EOF (or with the buffer full), whatever's left without a trailing
+     * newline still runs as a command: the client is done sending, so the
+     * line is complete as far as it's ever going to be.
      */
     if (context->length > 0) {
         ngx_http_ip_acl_handle_command(client, context->buffer, context->length);
@@ -1030,6 +1113,13 @@ ngx_http_ip_acl_write_handler(ngx_event_t *ev)
         n = client->send(client, context->response + context->response_sent,
                          context->response_len - context->response_sent);
         if (n == NGX_AGAIN) {
+            /* The read timeout guards against a stalled sender, not a
+             * reader that's slow to take a long reply.
+             */
+            if (client->read->timer_set) {
+                ngx_del_timer(client->read);
+            }
+
             if (!client->write->active
                 && ngx_add_event(client->write, NGX_WRITE_EVENT, 0) != NGX_OK)
             {
@@ -1068,6 +1158,7 @@ ngx_http_ip_acl_handle_command(ngx_connection_t *client, char *buf, size_t n)
     ngx_http_ip_acl_node_t      *node, *found;
     ngx_http_ip_acl_list_shm_t  *list;
     size_t                       response_len;
+    ngx_uint_t                   i, attempt;
 
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
         n--;
@@ -1108,27 +1199,49 @@ ngx_http_ip_acl_handle_command(ngx_connection_t *client, char *buf, size_t n)
         }
 
         if (buf[0] == '+') {
-            ngx_http_ip_acl_lock(list);
+            /* Expired entries are only evicted lazily, so the zone can be
+             * full of ones nobody has looked up since. If the insert finds
+             * no room, sweep them out of every list (they all share the
+             * zone) and try once more.
+             */
+            for (attempt = 0; /* void */; attempt++) {
+                ngx_http_ip_acl_lock(list);
 
-            found = ngx_http_ip_acl_lookup(list, ngx_http_ip_acl_slab_pool,
-                                           (u_char *) ip, ip_len, ngx_time());
-
-            if (found != NULL) {
-                /* already in the list: re-adding refreshes the expiry */
-                found->expires = ngx_time() + IP_ACL_TTL_SEC;
-
-            } else {
-                node = ngx_http_ip_acl_insert(list, ngx_http_ip_acl_slab_pool,
+                node = ngx_http_ip_acl_lookup(list, ngx_http_ip_acl_slab_pool,
                                               (u_char *) ip, ip_len,
-                                              ngx_time() + IP_ACL_TTL_SEC);
-                if (node == NULL) {
-                    ngx_unlock(&list->lock);
-                    (void) ngx_http_ip_acl_reply(client, "ERR no memory\n");
-                    return;
+                                              ngx_time());
+
+                if (node != NULL) {
+                    /* already in the list: re-adding refreshes the expiry */
+                    node->expires = ngx_time() + IP_ACL_TTL_SEC;
+
+                } else {
+                    node = ngx_http_ip_acl_insert(list,
+                                                  ngx_http_ip_acl_slab_pool,
+                                                  (u_char *) ip, ip_len,
+                                                  ngx_time() + IP_ACL_TTL_SEC);
+                }
+
+                ngx_unlock(&list->lock);
+
+                if (node != NULL || attempt == 1) {
+                    break;
+                }
+
+                for (i = 0; i < ngx_http_ip_acl_shm->nlists; i++) {
+                    ngx_http_ip_acl_lock(&ngx_http_ip_acl_shm->lists[i]);
+                    ngx_http_ip_acl_expire(&ngx_http_ip_acl_shm->lists[i],
+                                           ngx_http_ip_acl_slab_pool,
+                                           ngx_time());
+                    ngx_unlock(&ngx_http_ip_acl_shm->lists[i].lock);
                 }
             }
 
-            ngx_unlock(&list->lock);
+            if (node == NULL) {
+                (void) ngx_http_ip_acl_reply(client, "ERR no memory\n");
+                return;
+            }
+
             (void) ngx_http_ip_acl_reply(client, "OK\n");
 
         } else {

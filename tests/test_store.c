@@ -195,6 +195,40 @@ test_expiry(void)
 }
 
 static void
+test_expire_sweep(void)
+{
+    ngx_http_ip_acl_list_shm_t  *list = new_list();
+    ngx_http_ip_acl_node_t      *n;
+    char                         ip[IP_ACL_ENTRY_LEN];
+    unsigned                     i;
+
+    printf("sweep evicts every expired entry and only those\n");
+
+    ngx_http_ip_acl_expire(list, NULL, 500);        /* empty list: no-op     */
+
+    for (i = 0; i < 200; i++) {
+        sprintf(ip, "172.16.0.%u", i);
+        add(list, ip, (i % 2) ? 100 : 1000);        /* odd ones are expired  */
+    }
+
+    ngx_http_ip_acl_expire(list, NULL, 500);
+    CHECK(list->count == 100);
+    CHECK(live == 100);
+
+    for (i = 0; i < 200; i++) {
+        sprintf(ip, "172.16.0.%u", i);
+        n = find(list, ip, 0);                      /* now=0: no lazy evict  */
+        CHECK((n != NULL) == (i % 2 == 0));
+    }
+
+    ngx_http_ip_acl_expire(list, NULL, 1000);
+    CHECK(list->count == 0);
+    CHECK(live == 0);
+
+    free(list);
+}
+
+static void
 test_crc_collision_pair(const collision_t *c)
 {
     ngx_http_ip_acl_list_shm_t  *list = new_list();
@@ -331,6 +365,7 @@ main(void)
 
     test_basic();
     test_expiry();
+    test_expire_sweep();
 
     printf("searching for CRC32 collisions...\n");
     n = find_collisions(cs, 2000);
