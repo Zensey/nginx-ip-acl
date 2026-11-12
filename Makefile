@@ -5,9 +5,11 @@ SOCK       := /tmp/ip_acl.sock
 
 .PHONY: test build build-nocache run stop logs shell smoke export clean rebuild
 
-## Run the unit tests (list tree + CRC32 collision cases) in the builder image.
+## Run the unit tests (list tree + CRC32 collision cases) in the builder image:
+## build the test binary quietly, then run it so its report is what you see.
 test:
-	docker buildx build --progress=plain --target test --no-cache-filter test .
+	docker buildx build -q --target test -t $(IMAGE)-test .
+	docker run --rm -t $(IMAGE)-test
 
 ## Build the Docker image (cached).
 build:
@@ -52,7 +54,7 @@ export:
 
 ## Remove the built image, any stopped container, and the extracted .so.
 clean: stop
-	-docker rmi $(IMAGE) >/dev/null 2>&1
+	-docker rmi $(IMAGE) $(IMAGE)-test >/dev/null 2>&1
 	-rm -f ngx_http_ip_acl_module.so
 
 ## build-nocache + export in one shot.

@@ -13,8 +13,8 @@ nginx shared-memory zone.
 
 ## Build & run
 
-No linter is set up. The list tree has unit tests (`make test`, i.e.
-`docker build --target test .`); everything else is verified by a manual build +
+No linter is set up. The list tree has unit tests (`make test`: builds the `test` Dockerfile stage, then runs that
+image so the test report is printed); everything else is verified by a manual build +
 smoke test over the socket (see "Building with Docker" below).
 
 ### Native build

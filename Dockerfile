@@ -43,13 +43,15 @@ COPY --from=builder /nginx-src/objs/ngx_http_ip_acl_module.so /ngx_http_ip_acl_m
 
 # ── test stage ───────────────────────────────────────────────────────────────
 # Unit tests for the list tree (ngx_http_ip_acl_store.c), compiled against the
-# nginx headers/objects configured in the builder stage; the build fails if a
-# test does:
-#   docker build --target test .
+# nginx headers/objects configured in the builder stage. Building the stage
+# only compiles them; running the image executes them and prints the report
+# (exit status non-zero if a test fails) — see `make test`:
+#   docker build --target test -t nginx-ipacl-c-test . && docker run --rm nginx-ipacl-c-test
 FROM builder AS test
 COPY ./tests /tests
 RUN find /tests -type f | xargs dos2unix
-RUN cd /nginx-src     && gcc -g -O1 -DIP_ACL_STORE_TEST -Wall -Wextra -Wno-unused-parameter         -I src/core -I src/event -I src/event/modules -I src/os/unix         -I objs -I /module         -o /tests/test_store         /tests/test_store.c /module/ngx_http_ip_acl_store.c         src/core/ngx_rbtree.c src/core/ngx_crc32.c     && /tests/test_store
+RUN cd /nginx-src     && gcc -g -O1 -DIP_ACL_STORE_TEST -Wall -Wextra -Wno-unused-parameter         -I src/core -I src/event -I src/event/modules -I src/os/unix         -I objs -I /module         -o /tests/test_store         /tests/test_store.c /module/ngx_http_ip_acl_store.c         src/core/ngx_rbtree.c src/core/ngx_crc32.c
+CMD ["/tests/test_store"]
 
 # ── runtime stage ─────────────────────────────────────────────────────────────
 FROM nginx:1.26-bookworm
