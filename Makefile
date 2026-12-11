@@ -1,7 +1,7 @@
 IMAGE      := nginx-ipacl-c
 CONTAINER  := nginx-ipacl-c
 PORT       := 8000
-SOCK       := /tmp/ip_acl.sock
+SOCK       := /var/run/nginx_ip_acl/ip_acl.sock
 
 .PHONY: test build build-nocache run stop logs shell smoke export clean rebuild
 

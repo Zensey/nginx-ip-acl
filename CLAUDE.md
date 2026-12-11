@@ -44,8 +44,8 @@ cp objs/ngx_http_ip_acl_module.so /etc/nginx/modules/
 docker buildx build --no-cache --progress=plain -t nginx-ip_acl-c .
 docker run --rm -p 8000:8000 --name nginx-ip_acl-c nginx-ip_acl-c
 
-docker exec nginx-ip_acl-c sh -c "printf '+blacklist,172.17.0.1\n' | nc -U /tmp/ip_acl.sock"
-docker exec nginx-ip_acl-c sh -c "printf 'list blacklist\n' | nc -U /tmp/ip_acl.sock"
+docker exec nginx-ip_acl-c sh -c "printf '+blacklist,172.17.0.1\n' | nc -U /var/run/nginx_ip_acl/ip_acl.sock"
+docker exec nginx-ip_acl-c sh -c "printf 'list blacklist\n' | nc -U /var/run/nginx_ip_acl/ip_acl.sock"
 
 curl -v --interface 192.168.1.100 http://127.0.0.1:8000/   # blacklisted IP -> 429
 curl -v http://127.0.0.1:8000/                              # non-listed IP -> 200/404
@@ -149,7 +149,18 @@ you'll need them to trace a request or a socket command:
 
 - **Socket permissions**: nginx creates Unix listeners 0666;
   `ngx_http_ip_acl_init_module` (runs in the master after the listening
-  sockets are opened) chmods the control socket to 0600.
+  sockets are opened) chmods the control socket to 0660. The socket lives in
+  `/var/run/nginx_ip_acl/` (`root:ipctl`, 2750): the setgid bit hands
+  the socket the `ipctl` group, so its members can use it without
+  root. nginx does not create that directory: the runtime Dockerfile stage
+  does, and on Debian `contrib/debian/install.sh` installs a systemd-tmpfiles
+  entry for it (and for `/var/lib/nginx_ip_acl`), since `/run` is a tmpfs.
+
+- **Debian install** (`contrib/debian/install.sh`, run as root): builds the
+  module against the installed nginx's version (`--so PATH` to skip),
+  installs it via `/etc/nginx/modules-enabled`, creates the group and the
+  tmpfiles entry. It doesn't edit `nginx.conf`. Verified by running it in a
+  `debian:bookworm` container with the distro nginx and `systemd` installed.
 
 - **Reload**: the zone name is `ip_acl_shm_<crc32 of the list names in
   order>`, so renaming/reordering lists gets a fresh zone (reloaded from the
@@ -169,10 +180,14 @@ Three-stage `Dockerfile`:
 2. **`export`** (`FROM scratch`) — holds nothing but the compiled `.so`, for
    extracting the build artifact to the host (see above).
 3. **default runtime** (`nginx:1.26-bookworm`) — copies the `.so` into
-   `/etc/nginx/modules/` and `nginx.conf` into place; this is the stage built
+   `/etc/nginx/modules/` and `nginx.conf` into place, and creates the
+   `ipctl` group, the socket directory `/var/run/nginx_ip_acl`
+   (`root:ipctl`, 2750) and the persist-file directory
+   `/var/lib/nginx_ip_acl` (owned by `nginx`, since a worker writes the
+   files); this is the stage built
    by a plain `docker build -t ... .`.
 
-`nginx.conf` loads the module, wires `ip_acl_socket /tmp/ip_acl.sock;` at the
+`nginx.conf` loads the module, wires `ip_acl_socket /var/run/nginx_ip_acl/ip_acl.sock;` at the
 `http {}` level, declares a `blacklist` and a `whitelist` list, and applies
 them (`deny`/`allow`) to a `server {}` listening on port 8000.
 

@@ -10,7 +10,7 @@ usable per server/location as a blacklist (**HTTP 429**) or a whitelist
 
 ```nginx
 http {
-    ip_acl_socket /tmp/banip.sock;
+    ip_acl_socket /var/run/nginx_ip_acl/ip_acl.sock;
 
     ip_acl_list blacklist;
     ip_acl_list whitelist;
@@ -56,11 +56,11 @@ never reaches `ip_acl_use` at all — same as it would bypass core `allow`/`deny
 Commands sent over the socket are line-based and address a list by name:
 
 ```sh
-echo '+blacklist,1.2.3.4' | nc -U /tmp/banip.sock
+echo '+blacklist,1.2.3.4' | nc -U /var/run/nginx_ip_acl/ip_acl.sock
 # OK
-echo 'list blacklist' | nc -U /tmp/banip.sock
+echo 'list blacklist' | nc -U /var/run/nginx_ip_acl/ip_acl.sock
 # 1.2.3.4
-echo '-blacklist,1.2.3.4' | nc -U /tmp/banip.sock
+echo '-blacklist,1.2.3.4' | nc -U /var/run/nginx_ip_acl/ip_acl.sock
 # OK
 ```
 
@@ -77,8 +77,51 @@ Each command must end with a newline. A line cut short is not run until the
 rest of it (or EOF) arrives; a connection that stays idle or mid-line for 5
 seconds is dropped.
 
-The control socket is created with mode `0600`, owned by the user nginx was
-started as (normally root) — only that user can manage the lists.
+### Socket access and directories
+
+The control socket is created with mode `0660`. Its owner is the user nginx
+was started as (normally root); its group is the group of its directory,
+`/var/run/nginx_ip_acl`, which is owned by `root:ipctl` with mode
+`2750` (the setgid bit passes the group on to the socket). So root and members
+of the `ipctl` group can manage the lists, and nobody else can:
+
+```sh
+usermod -aG ipctl <user>    # takes effect at the user's next login
+```
+
+nginx does not create the socket's directory, and the persist files need a
+directory the worker user can write to (`/var/lib/nginx_ip_acl`). The Docker
+image creates both. On a host, `/var/run` is a tmpfs, so the socket directory
+has to be recreated on every boot. On Debian, the install script below sets
+all of this up.
+
+### Installing on Debian
+
+`contrib/debian/install.sh` installs the module next to Debian's own `nginx`
+package:
+
+```sh
+sudo ./contrib/debian/install.sh                 # builds the module for the installed nginx
+sudo ./contrib/debian/install.sh --so ./ngx_http_ip_acl_module.so   # or installs a ready one
+```
+
+It:
+- builds the module against the source of the installed nginx version;
+- installs it into nginx's modules path and enables it through
+  `/etc/nginx/modules-enabled`;
+- creates the `ipctl` group;
+- installs `/etc/tmpfiles.d/nginx_ip_acl.conf`, which creates both
+  directories now and on every boot:
+
+```
+d /run/nginx_ip_acl      2750 root     ipctl -
+d /var/lib/nginx_ip_acl  0700 www-data www-data     -
+```
+
+It does not edit `nginx.conf`: it prints the directives to add, then you run
+`nginx -t && systemctl restart nginx`. The worker user is read from the nginx
+config; override it with `NGINX_USER=...`. Run the script again after an nginx
+upgrade: a module only loads into the exact nginx version it was built for.
 
 
 ---
@@ -137,8 +180,8 @@ docker cp nginx-ip-acl-c:/etc/nginx/modules/ngx_http_ip_acl_module.so .
 
 ### Testing
 ```sh
-docker exec nginx-ip-acl-c sh -c "echo '+blacklist,172.17.0.1\n' | nc -U /tmp/banip.sock"
-docker exec nginx-ip-acl-c sh -c "echo 'list blacklist\n' | nc -U /tmp/banip.sock"
+docker exec nginx-ip-acl-c sh -c "echo '+blacklist,172.17.0.1\n' | nc -U /var/run/nginx_ip_acl/ip_acl.sock"
+docker exec nginx-ip-acl-c sh -c "echo 'list blacklist\n' | nc -U /var/run/nginx_ip_acl/ip_acl.sock"
 ```
 
 To copy just the built `.so` out to the host (no running container needed):

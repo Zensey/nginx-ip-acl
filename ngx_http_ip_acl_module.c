@@ -714,7 +714,11 @@ ngx_http_ip_acl_postconfiguration(ngx_conf_t *cf)
 /* nginx creates every Unix-socket listener world-writable (0666), which
  * would let any local user edit the lists — add itself to a whitelist, say.
  * Runs in the master right after the listening sockets are opened; narrow
- * the control socket down to the user nginx was started as.
+ * the control socket down to its owner and group. The owner is the user
+ * nginx was started as; the group is the master's (root) unless the
+ * socket's directory is setgid, in which case the socket inherits the
+ * directory's group — that's how an operator group (ipctl) gets
+ * access without root.
  */
 static ngx_int_t
 ngx_http_ip_acl_init_module(ngx_cycle_t *cycle)
@@ -729,7 +733,9 @@ ngx_http_ip_acl_init_module(ngx_cycle_t *cycle)
     /* A failed init_module makes nginx exit — master included, on a reload —
      * so a failure here is only logged.
      */
-    if (chmod((char *) mcf->socket_path.data, S_IRUSR | S_IWUSR) == -1) {
+    if (chmod((char *) mcf->socket_path.data,
+              S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP) == -1)
+    {
         ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
                       "ip_acl: chmod() \"%V\" failed", &mcf->socket_path);
     }

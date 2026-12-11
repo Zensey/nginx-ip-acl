@@ -63,5 +63,16 @@ COPY --from=builder /nginx-src/objs/ngx_http_ip_acl_module.so \
 
 COPY nginx.conf /etc/nginx/nginx.conf
 
+# Directory for the control socket (ip_acl_socket in nginx.conf); nginx won't
+# create it. Only root and the ipctl group can reach the socket, and
+# the setgid bit gives the socket that group (see contrib/debian/install.sh).
+RUN groupadd --system ipctl \
+    && install -d -o root -g ipctl -m 2750 /var/run/nginx_ip_acl
+
+# Directory for the lists' persist files (ip_acl_list in nginx.conf). They are
+# written by a worker process (user nginx), via a ".tmp" file renamed into
+# place, so the worker needs write access to the directory itself.
+RUN install -d -o nginx -g nginx -m 0700 /var/lib/nginx_ip_acl
+
 EXPOSE 8000
 CMD ["nginx", "-g", "daemon off;"]
